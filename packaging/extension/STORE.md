@@ -15,7 +15,7 @@ has been submitted to a store yet.
    make the bridge accept it, otherwise the popup says the app is not
    connected:
    - for yourself: `supertelechargeur-host install --chrome-id <id>`;
-   - for everyone: add the id next to `CHROME_DEV_ID` in
+   - for everyone: add the id to `CHROME_STORE_IDS` in
      `crates/dm-host/src/install.rs` and release a new version of the app.
 
 Microsoft Edge has its own store (<https://partner.microsoft.com/dashboard/microsoftedge>);

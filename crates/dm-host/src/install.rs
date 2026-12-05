@@ -11,6 +11,9 @@ pub const HOST_NAME: &str = "com.supertelechargeur.host";
 /// Id of the unpacked extension, fixed by the `key` in its manifest. A build
 /// published on a store gets another id: pass it with `--chrome-id`.
 pub const CHROME_DEV_ID: &str = "ihalnhhlbcmiepnloapnffbiefafiipa";
+/// Ids the extension was given by the stores (Chrome Web Store, Edge
+/// Add-ons), accepted without `--chrome-id`. Add each one once known.
+pub const CHROME_STORE_IDS: &[&str] = &[];
 /// `browser_specific_settings.gecko.id` in the extension manifest.
 pub const FIREFOX_ID: &str = "supertelechargeur@supertelechargeur.local";
 
@@ -44,6 +47,7 @@ struct Target {
 pub fn run(args: &[String], action: Action) -> Result<(), String> {
     let mut dry_run = false;
     let mut chrome_ids = vec![CHROME_DEV_ID.to_owned()];
+    chrome_ids.extend(CHROME_STORE_IDS.iter().map(|id| (*id).to_owned()));
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
