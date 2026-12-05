@@ -1,6 +1,7 @@
 //! A minimal local HTTP server for the end-to-end tests.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -21,6 +22,8 @@ pub struct Config {
     pub required_header: Option<&'static str>,
     /// Answer this many requests with 429 before behaving.
     pub busy_for: u64,
+    /// Bodies served at specific lower-case paths instead of the payload.
+    pub routes: HashMap<String, Vec<u8>>,
 }
 
 impl Default for Config {
@@ -31,6 +34,7 @@ impl Default for Config {
             slow_only_from_zero: false,
             required_header: None,
             busy_for: 0,
+            routes: HashMap::new(),
         }
     }
 }
@@ -129,6 +133,20 @@ async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent:
             let (a, b) = r.trim().split_once('-')?;
             Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
         });
+    let path = request
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split('?').next())
+        .unwrap_or_default();
+    let data: &[u8] = match config.routes.get(path) {
+        Some(body) => body,
+        None => &data,
+    };
+    let content_type = if data.starts_with(b"#EXTM3U") {
+        "application/vnd.apple.mpegurl"
+    } else {
+        "application/octet-stream"
+    };
     let (head, body, offset) = match range {
         Some((a, b)) => (
             format!(
@@ -138,10 +156,10 @@ async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent:
             &data[a..=b],
             a,
         ),
-        None => ("HTTP/1.1 200 OK\r\n".to_owned(), &data[..], 0),
+        None => ("HTTP/1.1 200 OK\r\n".to_owned(), data, 0),
     };
     let head = format!(
-        "{head}Content-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+        "{head}Content-Type: {content_type}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if stream.write_all(head.as_bytes()).await.is_err() {

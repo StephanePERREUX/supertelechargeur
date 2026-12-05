@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::filename;
+use crate::hls;
 use crate::limiter::RateLimiter;
 
 const MAX_CONNECTIONS: usize = 32;
@@ -40,6 +41,8 @@ pub enum Error {
     Cancelled,
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     Checksum { expected: String, actual: String },
+    #[error("this stream cannot be downloaded: {0}")]
+    Stream(String),
     #[error("a download task crashed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("database error: {0}")]
@@ -82,7 +85,12 @@ impl DownloadOptions {
     }
 
     fn get(&self, client: &Client) -> RequestBuilder {
-        let mut request = client.get(&self.url).header(ACCEPT_ENCODING, "identity");
+        self.get_url(client, &self.url)
+    }
+
+    /// A request for `url` carrying this download's extra headers.
+    pub(crate) fn get_url(&self, client: &Client, url: &str) -> RequestBuilder {
+        let mut request = client.get(url).header(ACCEPT_ENCODING, "identity");
         for (name, value) in &self.headers {
             request = request.header(name.as_str(), value.as_str());
         }
@@ -111,6 +119,18 @@ impl Progress {
         }
     }
 
+    pub(crate) fn add(&self, bytes: u64) -> u64 {
+        self.downloaded.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+
+    pub(crate) fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_path(&self, path: &Path) {
+        *self.path.lock().unwrap() = Some(path.to_owned());
+    }
+
     /// Where the finished file will be; `None` until the name has been settled.
     pub fn path(&self) -> Option<PathBuf> {
         self.path.lock().unwrap().clone()
@@ -130,6 +150,7 @@ pub fn default_client() -> Result<Client> {
 pub fn remove_partial(target: &Path) {
     let _ = std::fs::remove_file(part_path(target));
     let _ = std::fs::remove_file(state_path(target));
+    let _ = std::fs::remove_dir_all(hls::parts_dir(target));
 }
 
 /// Downloads `opts.url` and returns the path of the finished file.
@@ -156,6 +177,13 @@ pub async fn download(
             _ = tokio::time::sleep(backoff(failures)) => {}
         }
     };
+    if hls::is_playlist(&opts.url, probe.content_type.as_deref()) {
+        let target = hls::download(client, opts, &progress, &cancel).await?;
+        if let Some(expected) = &opts.sha256 {
+            verify_sha256(&target, expected).await?;
+        }
+        return Ok(target);
+    }
     let name = filename::sanitize(opts.file_name.as_deref().unwrap_or(&probe.name));
     fs::create_dir_all(&opts.dir).await?;
     progress
@@ -196,6 +224,7 @@ struct Probe {
     /// Strong ETag or Last-Modified, sent back as `If-Range`.
     validator: Option<String>,
     name: String,
+    content_type: Option<String>,
 }
 
 /// Asks for the first byte only: a 206 answer proves range support and gives
@@ -236,6 +265,7 @@ async fn probe(
         ranged,
         validator,
         name,
+        content_type: header(reqwest::header::CONTENT_TYPE),
     })
 }
 
@@ -248,17 +278,17 @@ fn content_range_total(resp: &Response) -> Option<u64> {
 // ---------------------------------------------------------------------------
 // Choosing the target file
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-fn part_path(target: &Path) -> PathBuf {
+pub(crate) fn part_path(target: &Path) -> PathBuf {
     with_suffix(target, ".part")
 }
 
-fn state_path(target: &Path) -> PathBuf {
+pub(crate) fn state_path(target: &Path) -> PathBuf {
     with_suffix(target, ".part.json")
 }
 
@@ -266,7 +296,7 @@ fn state_path(target: &Path) -> PathBuf {
 /// can never share a partial file.
 static ACTIVE_TARGETS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
-struct Claim(PathBuf);
+pub(crate) struct Claim(PathBuf);
 
 impl Claim {
     fn try_new(target: &Path) -> Option<Self> {
@@ -297,7 +327,7 @@ fn numbered(path: &Path, n: u32) -> PathBuf {
 /// earlier attempt at this same URL (returned with its state when it can be
 /// resumed, restarted in place otherwise) or entirely free. Finished files and
 /// other downloads' partial files are never touched.
-fn choose_target(
+pub(crate) fn choose_target(
     candidate: &Path,
     url: &str,
     resumable_total: Option<u64>,
@@ -318,7 +348,7 @@ fn choose_target(
                 return (path, claim, resumable.then_some(state));
             }
             Some(_) => {}
-            None if part_path(&path).exists() => {}
+            None if part_path(&path).exists() || hls::parts_dir(&path).exists() => {}
             None => return (path, claim, None),
         }
     }
@@ -355,7 +385,7 @@ impl Segment {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     url: String,
     total: u64,
     validator: Option<String>,
@@ -382,6 +412,17 @@ impl State {
             total,
             validator,
             segments,
+        }
+    }
+
+    /// Marks `target` as an unfinished download of `url` whose progress is
+    /// kept elsewhere (a segmented stream).
+    pub(crate) fn marker(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            total: 0,
+            validator: None,
+            segments: Vec::new(),
         }
     }
 
@@ -416,7 +457,7 @@ impl State {
     }
 
     /// Written to a temporary file first so a crash never leaves half a state.
-    async fn save(&self, target: &Path) -> Result<()> {
+    pub(crate) async fn save(&self, target: &Path) -> Result<()> {
         let path = state_path(target);
         let tmp = with_suffix(&path, ".tmp");
         let json = serde_json::to_vec(self).expect("state is always serialisable");
@@ -638,11 +679,11 @@ async fn fetch_segment(shared: &Shared, index: usize, file: &mut fs::File) -> Re
 }
 
 /// 1 s, 2 s, 4 s, ... capped at 30 s.
-fn backoff(failures: u32) -> Duration {
+pub(crate) fn backoff(failures: u32) -> Duration {
     Duration::from_millis(500 << failures.min(6)).min(MAX_BACKOFF)
 }
 
-fn is_retryable(error: &Error) -> bool {
+pub(crate) fn is_retryable(error: &Error) -> bool {
     match error {
         Error::Http(_) | Error::Truncated => true,
         Error::Status(s) => {

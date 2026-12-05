@@ -5,6 +5,7 @@
 
 mod engine;
 mod filename;
+mod hls;
 mod limiter;
 mod manager;
 
