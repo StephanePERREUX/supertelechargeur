@@ -4,10 +4,10 @@
 mod i18n;
 mod icons;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use dm_core::{APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status};
+use dm_core::{APP_NAME, DownloadInfo, FileKind, Manager, NewDownload, Schedule, Settings, Status};
 use iced::widget::{
     button, center, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
     scrollable, space, stack, svg, text, text_input,
@@ -152,18 +152,14 @@ impl Category {
         }
     }
 
-    fn extensions(self) -> &'static [&'static str] {
+    fn kind(self) -> Option<FileKind> {
         match self {
-            Category::Compressed => &["zip", "rar", "7z", "gz", "bz2", "xz", "tar", "tgz", "zst"],
-            Category::Documents => &[
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "txt", "epub",
-            ],
-            Category::Music => &["mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma"],
-            Category::Programs => &["exe", "msi", "dmg", "pkg", "deb", "rpm", "apk", "appimage"],
-            Category::Video => &[
-                "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "mpg", "mpeg",
-            ],
-            Category::All | Category::Unfinished | Category::Finished => &[],
+            Category::Compressed => Some(FileKind::Compressed),
+            Category::Documents => Some(FileKind::Documents),
+            Category::Music => Some(FileKind::Music),
+            Category::Programs => Some(FileKind::Programs),
+            Category::Video => Some(FileKind::Video),
+            Category::All | Category::Unfinished | Category::Finished => None,
         }
     }
 
@@ -172,12 +168,7 @@ impl Category {
             Category::All => true,
             Category::Unfinished => item.status != Status::Completed,
             Category::Finished => item.status == Status::Completed,
-            by_type => {
-                let extension = Path::new(&item.name)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
-                extension.is_some_and(|e| by_type.extensions().contains(&e.as_str()))
-            }
+            by_type => FileKind::of(&item.name) == by_type.kind(),
         }
     }
 }
@@ -240,6 +231,7 @@ enum Message {
     UserChanged(String),
     PasswordChanged(String),
     DarkToggled(bool),
+    SortToggled(bool),
     ScheduleToggled(bool),
     ScheduleStart(Hour),
     ScheduleStop(Hour),
@@ -491,6 +483,10 @@ impl App {
             }
             Message::UserChanged(user) => self.user = user,
             Message::PasswordChanged(password) => self.password = password,
+            Message::SortToggled(sort) => {
+                self.settings.sort_by_type = sort;
+                self.manager.set_settings(self.settings.clone());
+            }
             Message::DarkToggled(dark) => {
                 self.settings.dark = dark;
                 self.manager.set_settings(self.settings.clone());
@@ -1098,6 +1094,10 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
+            checkbox(self.settings.sort_by_type)
+                .label(t.sort_by_type)
+                .text_size(13)
+                .on_toggle(Message::SortToggled),
             checkbox(self.settings.dark)
                 .label(t.dark_theme)
                 .text_size(13)

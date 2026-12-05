@@ -12,6 +12,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{self, DownloadOptions, Error, Progress, Result};
+use crate::kind::FileKind;
 use crate::limiter::RateLimiter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,9 @@ pub struct Settings {
     /// Proxy for web downloads; empty to follow the system's settings.
     #[serde(default)]
     pub proxy: String,
+    /// Save videos, music, documents... each in a folder of their own.
+    #[serde(default)]
+    pub sort_by_type: bool,
 }
 
 /// A daily time window, in minutes since midnight. A window whose stop is
@@ -98,6 +102,7 @@ impl Settings {
             schedule: None,
             dark: false,
             proxy: String::new(),
+            sort_by_type: false,
         }
     }
 }
@@ -257,13 +262,26 @@ pub fn default_download_dir() -> PathBuf {
 /// "wherever the user saves downloads".
 pub fn enqueue(db_path: &Path, mut request: NewDownload) -> Result<i64> {
     let db = open_db(db_path)?;
-    if request.dir.as_os_str().is_empty() {
-        request.dir = match saved_settings(&db)? {
-            Some(settings) => settings.download_dir,
-            None => default_download_dir(),
-        };
-    }
+    let settings = match saved_settings(&db)? {
+        Some(settings) => settings,
+        None => Settings::with_dir(default_download_dir()),
+    };
+    place(&mut request, &settings);
     Ok(insert_request(&db, &request)?)
+}
+
+/// Decides the folder of a new download: the usual one unless another was
+/// asked for, and inside it the folder of the file's type when sorting is on.
+fn place(request: &mut NewDownload, settings: &Settings) {
+    if request.dir.as_os_str().is_empty() {
+        request.dir = settings.download_dir.clone();
+    }
+    if settings.sort_by_type
+        && request.dir == settings.download_dir
+        && let Some(kind) = FileKind::of_download(&request.url, request.file_name.as_deref())
+    {
+        request.dir.push(kind.folder());
+    }
 }
 
 fn open_db(path: &Path) -> Result<Connection> {
@@ -363,9 +381,10 @@ impl Manager {
     }
 
     /// Queues a download; it starts as soon as a slot is free.
-    pub fn add(&self, request: NewDownload) -> Result<i64> {
+    pub fn add(&self, mut request: NewDownload) -> Result<i64> {
         let id = {
             let mut inner = self.shared.inner.lock().unwrap();
+            place(&mut request, &inner.settings);
             let id = insert_request(&inner.db, &request)?;
             inner.entries.push(Entry {
                 id,

@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{Config, payload, serve};
@@ -323,4 +323,52 @@ async fn schedule_keeps_downloads_inside_its_window() {
     manager.set_settings(settings);
     let list = wait_until(&manager, |_| {}, |list| list[0].status == Status::Completed).await;
     assert!(std::fs::read(list[0].path.as_ref().unwrap()).unwrap() == *data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_are_sorted_into_folders_by_type() {
+    let server = serve(payload(2000), Config::default()).await;
+    let (db, dir, elsewhere) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let manager = open(db.path(), dir.path(), 3);
+    let mut settings = manager.settings();
+    settings.sort_by_type = true;
+    manager.set_settings(settings);
+
+    manager
+        .add(request(server.url("song.mp3"), dir.path()))
+        .unwrap();
+    manager
+        .add(request(server.url("unknown.xyz"), dir.path()))
+        .unwrap();
+    // A folder chosen for this one download is left alone.
+    manager
+        .add(request(server.url("film.mkv"), elsewhere.path()))
+        .unwrap();
+    // The browser bridge leaves the folder to us.
+    let mut bridged = request(server.url("get"), Path::new(""));
+    bridged.file_name = Some("Report.pdf".into());
+    dm_core::enqueue(&db.path().join("queue.db"), bridged).unwrap();
+    manager.poll_external();
+
+    let list = wait_until(
+        &manager,
+        |_| {},
+        |list| list.len() == 4 && list.iter().all(|item| item.status == Status::Completed),
+    )
+    .await;
+    let paths: Vec<PathBuf> = list.iter().map(|item| item.path.clone().unwrap()).collect();
+    assert_eq!(
+        paths,
+        [
+            dir.path().join("Music").join("song.mp3"),
+            dir.path().join("unknown.xyz"),
+            elsewhere.path().join("film.mkv"),
+            dir.path().join("Documents").join("Report.pdf"),
+        ]
+    );
+    assert!(paths.iter().all(|path| path.is_file()));
 }

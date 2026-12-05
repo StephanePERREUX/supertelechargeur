@@ -9,6 +9,7 @@ mod ffmpeg;
 mod filename;
 mod ftp;
 mod hls;
+mod kind;
 mod limiter;
 mod manager;
 
@@ -19,6 +20,7 @@ pub use engine::{
 pub use ffmpeg::{
     can_install as can_install_ffmpeg, find as find_ffmpeg, install as install_ffmpeg,
 };
+pub use kind::FileKind;
 pub use limiter::RateLimiter;
 pub use manager::{
     APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status, data_dir,
