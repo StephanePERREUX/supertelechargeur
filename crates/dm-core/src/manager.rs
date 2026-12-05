@@ -1,6 +1,7 @@
 //! The download queue: several downloads at once, pause / resume / remove,
 //! all persisted in SQLite so the list survives a restart.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,6 +80,25 @@ pub struct Settings {
     /// their default visibility. Opaque to the queue.
     #[serde(default)]
     pub toggled: Vec<String>,
+    /// Queues besides the main one, whose limits are `max_concurrent` and
+    /// `schedule` above.
+    #[serde(default)]
+    pub queues: Vec<Queue>,
+    /// BitTorrent: cap on what is sent to other peers, in bytes per second;
+    /// 0 for none.
+    #[serde(default)]
+    pub upload_limit: u64,
+}
+
+/// A named queue: its downloads run side by side up to its own limit, and
+/// only inside its own time window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queue {
+    /// Never 0, which is the main queue.
+    pub id: u32,
+    pub name: String,
+    pub max_concurrent: usize,
+    pub schedule: Option<Schedule>,
 }
 
 /// A daily time window, in minutes since midnight. A window whose stop is
@@ -113,7 +133,31 @@ impl Settings {
             sort_by_type: false,
             on_complete: String::new(),
             toggled: Vec::new(),
+            queues: Vec::new(),
+            upload_limit: 0,
         }
+    }
+
+    /// The queue a download marked `queue` really belongs to: the main one
+    /// when its own no longer exists.
+    pub fn queue_of(&self, queue: u32) -> u32 {
+        match self.queues.iter().any(|q| q.id == queue) {
+            true => queue,
+            false => 0,
+        }
+    }
+
+    /// How many downloads of `queue` may run at once, and when.
+    pub fn queue_limits(&self, queue: u32) -> (usize, Option<Schedule>) {
+        match self.queues.iter().find(|q| q.id == queue) {
+            Some(queue) => (queue.max_concurrent.max(1), queue.schedule),
+            None => (self.max_concurrent.max(1), self.schedule),
+        }
+    }
+
+    /// An id no queue uses yet.
+    pub fn free_queue_id(&self) -> u32 {
+        self.queues.iter().map(|q| q.id).max().unwrap_or(0) + 1
     }
 }
 
@@ -124,6 +168,10 @@ pub struct NewDownload {
     pub file_name: Option<String>,
     pub headers: Vec<(String, String)>,
     pub sha256: Option<String>,
+    /// The queue it waits in; 0 is the main one.
+    pub queue: u32,
+    /// BitTorrent: the files to download, `None` for all.
+    pub only_files: Option<Vec<usize>>,
 }
 
 /// A snapshot of one download, for display.
@@ -138,6 +186,9 @@ pub struct DownloadInfo {
     pub total: Option<u64>,
     /// Bytes per second, 0 unless running.
     pub speed: u64,
+    /// Bytes per second sent to other peers (BitTorrent), 0 unless running.
+    pub upload_speed: u64,
+    pub queue: u32,
     pub error: Option<String>,
     /// The finished file once completed; where it will be before that.
     pub path: Option<PathBuf>,
@@ -197,8 +248,10 @@ struct Inner {
     settings: Settings,
     /// Highest download id already looked at by `poll_external`.
     seen: i64,
-    /// False while a schedule is keeping downloads from running.
-    window_open: bool,
+    /// Queues a schedule is keeping from running right now.
+    closed: HashSet<u32>,
+    /// Local time of day when last told, in minutes.
+    minute: Option<u16>,
     stopped: bool,
 }
 
@@ -302,6 +355,22 @@ fn open_db(path: &Path) -> Result<Connection> {
     }
     let db = Connection::open(path)?;
     db.execute_batch(SCHEMA)?;
+    // Columns that came after the first version.
+    for (column, declaration) in [
+        ("queue", "INTEGER NOT NULL DEFAULT 0"),
+        ("only_files", "TEXT"),
+    ] {
+        let known: bool = db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = ?1",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !known {
+            db.execute_batch(&format!(
+                "ALTER TABLE downloads ADD COLUMN {column} {declaration}"
+            ))?;
+        }
+    }
     Ok(db)
 }
 
@@ -319,13 +388,19 @@ fn saved_settings(db: &Connection) -> rusqlite::Result<Option<Settings>> {
 fn insert_request(db: &Connection, request: &NewDownload) -> rusqlite::Result<i64> {
     let headers = serde_json::to_string(&request.headers).expect("headers serialise");
     db.execute(
-        "INSERT INTO downloads (url, dir, file_name, headers, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO downloads (url, dir, file_name, headers, sha256, queue, only_files)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             request.url,
             path_text(&request.dir),
             request.file_name,
             headers,
-            request.sha256
+            request.sha256,
+            request.queue,
+            request
+                .only_files
+                .as_ref()
+                .map(|files| serde_json::to_string(files).expect("indices serialise")),
         ],
     )?;
     Ok(db.last_insert_rowid())
@@ -334,7 +409,8 @@ fn insert_request(db: &Connection, request: &NewDownload) -> rusqlite::Result<i6
 /// Reads the downloads whose id is greater than `after`, oldest first.
 fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
     let mut query = db.prepare(
-        "SELECT id, url, dir, file_name, headers, sha256, status, downloaded, total, error, path
+        "SELECT id, url, dir, file_name, headers, sha256, status, downloaded, total, error, path,
+                queue, only_files
          FROM downloads WHERE id > ?1 ORDER BY id",
     )?;
     let rows = query.query_map([after], |row| {
@@ -346,6 +422,10 @@ fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
                 file_name: row.get(3)?,
                 headers: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
                 sha256: row.get(5)?,
+                queue: row.get(11)?,
+                only_files: row
+                    .get::<_, Option<String>>(12)?
+                    .and_then(|files| serde_json::from_str(&files).ok()),
             },
             status: Status::parse(&row.get::<_, String>(6)?),
             downloaded: row.get::<_, i64>(7)? as u64,
@@ -379,7 +459,8 @@ impl Manager {
                 inner: Mutex::new(Inner {
                     db,
                     entries,
-                    window_open: settings.schedule.is_none(),
+                    closed: HashSet::new(),
+                    minute: None,
                     settings,
                     seen,
                     stopped: false,
@@ -388,6 +469,7 @@ impl Manager {
                 handle,
             }),
         };
+        manager.shared.inner.lock().unwrap().refresh_windows();
         manager.shared.schedule();
         Ok(manager)
     }
@@ -442,21 +524,24 @@ impl Manager {
     pub fn apply_schedule(&self, minute: u16) {
         {
             let mut inner = self.shared.inner.lock().unwrap();
-            let open = inner.settings.schedule.is_none_or(|s| s.contains(minute));
-            if open != inner.window_open {
-                inner.window_open = open;
-                if !open {
-                    for index in 0..inner.entries.len() {
-                        let entry = &mut inner.entries[index];
-                        if entry.status == Status::Running {
-                            entry.status = Status::Queued;
-                            if let Some(task) = &entry.task {
-                                task.cancel.cancel();
-                            }
-                            inner.persist(&inner.entries[index]);
-                        }
-                    }
-                }
+            inner.minute = Some(minute);
+            inner.refresh_windows();
+        }
+        self.shared.schedule();
+    }
+
+    /// Moves a download to another queue (0 is the main one). A running
+    /// download carries on; the queue's limits apply from its next start.
+    pub fn move_to_queue(&self, id: i64, queue: u32) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let queue = inner.settings.queue_of(queue);
+            if let Some(entry) = inner.entries.iter_mut().find(|e| e.id == id) {
+                entry.request.queue = queue;
+                report(inner.db.execute(
+                    "UPDATE downloads SET queue = ?2 WHERE id = ?1",
+                    params![id, queue],
+                ));
             }
         }
         self.shared.schedule();
@@ -532,6 +617,11 @@ impl Manager {
                     downloaded: entry.downloaded,
                     total: entry.total,
                     speed,
+                    upload_speed: match (&entry.task, entry.status) {
+                        (Some(task), Status::Running) => task.progress.upload_speed(),
+                        _ => 0,
+                    },
+                    queue: entry.request.queue,
                     error: entry.error.clone(),
                     path: entry.path.clone(),
                 }
@@ -561,10 +651,21 @@ impl Manager {
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 params![json],
             ));
-            if settings.schedule.is_none() {
-                inner.window_open = true;
-            }
             inner.settings = settings;
+            // Downloads of a queue that is gone wait in the main one.
+            for index in 0..inner.entries.len() {
+                let queue = inner.entries[index].request.queue;
+                if inner.settings.queue_of(queue) != queue {
+                    inner.entries[index].request.queue = 0;
+                    let id = inner.entries[index].id;
+                    report(
+                        inner
+                            .db
+                            .execute("UPDATE downloads SET queue = 0 WHERE id = ?1", params![id]),
+                    );
+                }
+            }
+            inner.refresh_windows();
         }
         self.shared.schedule();
     }
@@ -654,6 +755,44 @@ impl Inner {
         ));
     }
 
+    /// Works out which queues their schedule closes at this time of day, and
+    /// sends the running downloads of those back to waiting. Until the time
+    /// is known, a queue with a schedule stays closed.
+    fn refresh_windows(&mut self) {
+        let minute = self.minute;
+        let is_closed = |schedule: Option<Schedule>| {
+            schedule.is_some_and(|s| minute.is_none_or(|minute| !s.contains(minute)))
+        };
+        let mut closed = HashSet::new();
+        if is_closed(self.settings.schedule) {
+            closed.insert(0);
+        }
+        closed.extend(
+            self.settings
+                .queues
+                .iter()
+                .filter(|queue| is_closed(queue.schedule))
+                .map(|queue| queue.id),
+        );
+        for index in 0..self.entries.len() {
+            let entry = &mut self.entries[index];
+            let queue = self.settings.queue_of(entry.request.queue);
+            // Only when the window has just closed: a download moved into a
+            // closed queue while running is left to finish.
+            if entry.status == Status::Running
+                && closed.contains(&queue)
+                && !self.closed.contains(&queue)
+            {
+                entry.status = Status::Queued;
+                if let Some(task) = &entry.task {
+                    task.cancel.cancel();
+                }
+                self.persist(&self.entries[index]);
+            }
+        }
+        self.closed = closed;
+    }
+
     /// Forgets the entry at `index`, along with any partial data it left.
     fn delete(&mut self, index: usize) {
         let entry = self.entries.remove(index);
@@ -681,31 +820,34 @@ impl Shared {
     /// Starts queued downloads, oldest first, while slots are free.
     fn schedule(self: &Arc<Self>) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.stopped || !inner.window_open {
+        if inner.stopped {
             return;
         }
         loop {
-            let running = inner
-                .entries
-                .iter()
-                .filter(|e| e.status == Status::Running)
-                .count();
-            if running >= inner.settings.max_concurrent.max(1) {
-                break;
+            let mut running: HashMap<u32, usize> = HashMap::new();
+            for entry in inner.entries.iter().filter(|e| e.status == Status::Running) {
+                *running
+                    .entry(inner.settings.queue_of(entry.request.queue))
+                    .or_default() += 1;
             }
+            // The oldest waiting download whose queue is open and has room.
             // An entry whose previous task is still winding down has to wait
             // for it: both would otherwise fight over the same partial file.
-            let Some(index) = inner
-                .entries
-                .iter()
-                .position(|e| e.status == Status::Queued && e.task.is_none())
-            else {
+            let Some(index) = inner.entries.iter().position(|e| {
+                let queue = inner.settings.queue_of(e.request.queue);
+                e.status == Status::Queued
+                    && e.task.is_none()
+                    && !inner.closed.contains(&queue)
+                    && running.get(&queue).copied().unwrap_or(0)
+                        < inner.settings.queue_limits(queue).0
+            }) else {
                 break;
             };
 
             let progress = Arc::new(Progress::default());
             let cancel = CancellationToken::new();
             let connections = inner.settings.connections;
+            let upload_limit = inner.settings.upload_limit;
             let entry = &mut inner.entries[index];
             entry.status = Status::Running;
             entry.error = None;
@@ -720,6 +862,8 @@ impl Shared {
             opts.sha256 = entry.request.sha256.clone();
             opts.connections = connections;
             opts.limiter = Some(self.limiter.clone());
+            opts.only_files = entry.request.only_files.clone();
+            opts.upload_limit = upload_limit;
 
             let id = entry.id;
             inner.persist(&inner.entries[index]);

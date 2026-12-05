@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dm_core::{
-    APP_NAME, CancellationToken, DownloadInfo, FileKind, GrabOptions, GrabProgress, GrabbedFile,
-    Manager, NewDownload, Schedule, Settings, Status,
+    APP_NAME, CancellationToken, DownloadInfo, DownloadOptions, FileKind, GrabOptions,
+    GrabProgress, GrabbedFile, Manager, NewDownload, Queue, Schedule, Settings, Status,
+    TorrentFile,
 };
 use iced::widget::{
     button, center, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
@@ -42,6 +43,19 @@ const MAX_DROPPED_FILE: u64 = 1024 * 1024;
 
 const GRAB_DEPTHS: [u32; 6] = [0, 1, 2, 3, 4, 5];
 
+/// A queue as offered in a list of choices; 0 is the main one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueueChoice {
+    id: u32,
+    name: String,
+}
+
+impl std::fmt::Display for QueueChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 /// The site grabber's dialog: what was asked, and how far it has got.
 #[derive(Default)]
 struct Grabber {
@@ -61,15 +75,17 @@ enum Column {
     Status,
     TimeLeft,
     Rate,
+    Upload,
     Url,
 }
 
 impl Column {
-    const ALL: [Column; 5] = [
+    const ALL: [Column; 6] = [
         Column::Size,
         Column::Status,
         Column::TimeLeft,
         Column::Rate,
+        Column::Upload,
         Column::Url,
     ];
 
@@ -79,6 +95,7 @@ impl Column {
             Column::Status => "col.status",
             Column::TimeLeft => "col.time",
             Column::Rate => "col.rate",
+            Column::Upload => "col.upload",
             Column::Url => "col.url",
         }
     }
@@ -89,6 +106,7 @@ impl Column {
             Column::Status => t.col_status,
             Column::TimeLeft => t.col_time_left,
             Column::Rate => t.col_rate,
+            Column::Upload => t.col_upload,
             Column::Url => t.col_url,
         }
     }
@@ -98,7 +116,7 @@ impl Column {
             Column::Size => SIZE_WIDTH,
             Column::Status => STATUS_WIDTH,
             Column::TimeLeft => TIME_WIDTH,
-            Column::Rate => RATE_WIDTH,
+            Column::Rate | Column::Upload => RATE_WIDTH,
             Column::Url => URL_WIDTH,
         }
     }
@@ -112,6 +130,10 @@ impl Column {
             Column::Status => status_cell(item, t),
             Column::TimeLeft => time_left_cell(item),
             Column::Rate => rate_cell(item, t),
+            Column::Upload if item.upload_speed > 0 => {
+                format!("{}/s", format_bytes(item.upload_speed, &t.units))
+            }
+            Column::Upload => String::new(),
             Column::Url => item.url.clone(),
         }
     }
@@ -378,6 +400,7 @@ enum Dialog {
     Ffmpeg,
     Customize,
     Grab,
+    Queues,
 }
 
 /// What a menu entry or a toolbar button does.
@@ -397,6 +420,9 @@ enum Action {
     Sort(Sort),
     Customize,
     Grab,
+    Queues,
+    /// Move the selected download to that queue.
+    MoveTo(u32),
     About,
 }
 
@@ -442,6 +468,21 @@ enum Message {
     GrabDownload,
     InstallFfmpeg,
     FfmpegInstalled(bool),
+    FilterQueue(Option<u32>),
+    QueueAdd,
+    QueueRemove(u32),
+    QueueName(u32, String),
+    QueueConcurrent(u32, usize),
+    QueueSchedule(u32, bool),
+    QueueStart(u32, Hour),
+    QueueStop(u32, Hour),
+    AddQueuePicked(QueueChoice),
+    BrowseAdd,
+    AddFolderPicked(Option<PathBuf>),
+    ListContents,
+    ContentsListed(Result<Vec<TorrentFile>, String>),
+    ContentTick(usize, bool),
+    UploadLimitChanged(String),
 }
 
 /// An hour of the day, as offered by the schedule pickers.
@@ -472,6 +513,19 @@ impl std::fmt::Display for Hour {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:02}:00", self.0)
     }
+}
+
+/// The positions of the ticked files of a torrent; `None` when there is no
+/// list or everything is ticked, which both mean "all of it".
+fn chosen_files(contents: Option<&[(TorrentFile, bool)]>) -> Option<Vec<usize>> {
+    let contents = contents?;
+    let chosen: Vec<usize> = contents
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, ticked))| *ticked)
+        .map(|(index, _)| index)
+        .collect();
+    (chosen.len() != contents.len()).then_some(chosen)
 }
 
 /// A download that failed for want of ffmpeg.
@@ -536,6 +590,16 @@ struct App {
     ffmpeg_offered: bool,
     installing: bool,
     grabber: Grabber,
+    /// Only show the downloads of this queue.
+    queue_filter: Option<u32>,
+    /// For the download being added: its folder (the usual one if unset),
+    /// its queue, and for a torrent its files with whether each is wanted.
+    add_dir: Option<PathBuf>,
+    add_queue: u32,
+    contents: Option<Vec<(TorrentFile, bool)>>,
+    listing: Option<CancellationToken>,
+    /// BitTorrent upload limit as typed, in KB/s.
+    upload_limit: String,
     /// Local time of day at the last refresh, in minutes.
     minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
@@ -546,6 +610,7 @@ struct App {
 impl App {
     fn new(manager: Manager) -> Self {
         let settings = manager.settings();
+        let settings_upload = settings.upload_limit;
         let limit = match settings.speed_limit {
             0 => String::new(),
             bytes => (bytes / 1024).max(1).to_string(),
@@ -570,6 +635,15 @@ impl App {
             grabber: Grabber {
                 depth: 1,
                 ..Grabber::default()
+            },
+            queue_filter: None,
+            add_dir: None,
+            add_queue: 0,
+            contents: None,
+            listing: None,
+            upload_limit: match settings_upload {
+                0 => String::new(),
+                bytes => (bytes / 1024).max(1).to_string(),
             },
             minute: local_minute(),
             limit,
@@ -643,6 +717,34 @@ impl App {
         }
     }
 
+    /// The main queue, then the named ones.
+    fn queue_choices(&self, t: &Text) -> Vec<QueueChoice> {
+        let main = QueueChoice {
+            id: 0,
+            name: t.queue_main.to_owned(),
+        };
+        let named = self.settings.queues.iter().map(|queue| QueueChoice {
+            id: queue.id,
+            name: queue.name.clone(),
+        });
+        std::iter::once(main).chain(named).collect()
+    }
+
+    /// Changes the limits of a queue, the main one included, and saves.
+    fn edit_queue(&mut self, id: u32, change: impl FnOnce(&mut usize, &mut Option<Schedule>)) {
+        match self.settings.queues.iter_mut().find(|queue| queue.id == id) {
+            Some(queue) => change(&mut queue.max_concurrent, &mut queue.schedule),
+            None if id == 0 => {
+                change(
+                    &mut self.settings.max_concurrent,
+                    &mut self.settings.schedule,
+                );
+            }
+            None => return,
+        }
+        self.manager.set_settings(self.settings.clone());
+    }
+
     fn selected_item(&self) -> Option<&DownloadInfo> {
         self.items
             .iter()
@@ -656,7 +758,7 @@ impl App {
         match action {
             Action::Resume => matches!(selected, Some(Status::Paused | Status::Failed)),
             Action::Stop => matches!(selected, Some(Status::Running | Status::Queued)),
-            Action::Delete | Action::OpenFolder => selected.is_some(),
+            Action::Delete | Action::OpenFolder | Action::MoveTo(_) => selected.is_some(),
             Action::ResumeAll => any(&[Status::Paused, Status::Failed]),
             Action::StopAll => any(&[Status::Running, Status::Queued]),
             Action::DeleteCompleted => any(&[Status::Completed]),
@@ -685,13 +787,118 @@ impl App {
             }
             Message::Select(id) => self.selected = Some(id),
             Message::Filter(category) => self.category = category,
-            Message::UrlChanged(url) => self.url = url,
+            Message::UrlChanged(url) => {
+                // The files listed belong to the address that was there.
+                self.contents = None;
+                self.url = url;
+            }
+            Message::FilterQueue(queue) => self.queue_filter = queue,
+            Message::QueueAdd => {
+                let id = self.settings.free_queue_id();
+                self.settings.queues.push(Queue {
+                    id,
+                    name: format!("{} {id}", t.queue_default_name),
+                    max_concurrent: 1,
+                    schedule: None,
+                });
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::QueueRemove(id) => {
+                self.settings.queues.retain(|queue| queue.id != id);
+                self.manager.set_settings(self.settings.clone());
+                if self.queue_filter == Some(id) {
+                    self.queue_filter = None;
+                }
+                if self.add_queue == id {
+                    self.add_queue = 0;
+                }
+            }
+            Message::QueueName(id, name) => {
+                if let Some(queue) = self.settings.queues.iter_mut().find(|q| q.id == id) {
+                    queue.name = name;
+                    self.manager.set_settings(self.settings.clone());
+                }
+            }
+            Message::QueueConcurrent(id, count) => self.edit_queue(id, |limit, _| *limit = count),
+            Message::QueueSchedule(id, enabled) => self.edit_queue(id, |_, schedule| {
+                *schedule = enabled.then_some(Schedule {
+                    start: 22 * 60,
+                    stop: 6 * 60,
+                });
+            }),
+            Message::QueueStart(id, hour) => self.edit_queue(id, |_, schedule| {
+                if let Some(schedule) = schedule {
+                    schedule.start = hour.minutes();
+                }
+            }),
+            Message::QueueStop(id, hour) => self.edit_queue(id, |_, schedule| {
+                if let Some(schedule) = schedule {
+                    schedule.stop = hour.minutes();
+                }
+            }),
+            Message::AddQueuePicked(choice) => self.add_queue = choice.id,
+            Message::BrowseAdd => {
+                let folder = self.add_dir.as_ref().unwrap_or(&self.settings.download_dir);
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(t.choose_folder)
+                    .set_directory(folder);
+                return Task::perform(dialog.pick_folder(), |picked| {
+                    Message::AddFolderPicked(picked.map(|folder| folder.path().to_owned()))
+                });
+            }
+            Message::AddFolderPicked(folder) => {
+                if folder.is_some() {
+                    self.add_dir = folder;
+                }
+            }
+            Message::ListContents => {
+                if let Ok(client) = dm_core::client_with_proxy(&self.settings.proxy) {
+                    self.error = None;
+                    let options =
+                        DownloadOptions::new(self.url.trim(), self.settings.download_dir.clone());
+                    let cancel = CancellationToken::new();
+                    self.listing = Some(cancel.clone());
+                    return Task::perform(
+                        async move {
+                            dm_core::torrent_contents(&client, &options, &cancel)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                        Message::ContentsListed,
+                    );
+                }
+            }
+            Message::ContentsListed(outcome) => {
+                if self.listing.take().is_some() {
+                    match outcome {
+                        Ok(files) => {
+                            self.contents =
+                                Some(files.into_iter().map(|file| (file, true)).collect());
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+            Message::ContentTick(index, ticked) => {
+                if let Some(entry) = self.contents.as_mut().and_then(|c| c.get_mut(index)) {
+                    entry.1 = ticked;
+                }
+            }
+            Message::UploadLimitChanged(typed) => {
+                self.upload_limit = typed.chars().filter(char::is_ascii_digit).take(9).collect();
+                let kilobytes: u64 = self.upload_limit.parse().unwrap_or(0);
+                self.settings.upload_limit = kilobytes * 1024;
+                self.manager.set_settings(self.settings.clone());
+            }
             Message::Sha256Changed(sha256) => self.sha256 = sha256,
             Message::SubmitAdd => self.add(),
             Message::CloseDialog => {
                 self.dialog = None;
                 self.error = None;
                 if let Some((_, cancel)) = self.grabber.running.take() {
+                    cancel.cancel();
+                }
+                if let Some(cancel) = self.listing.take() {
                     cancel.cancel();
                 }
             }
@@ -906,6 +1113,8 @@ impl App {
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
             Action::Customize => self.dialog = Some(Dialog::Customize),
+            Action::Queues => self.dialog = Some(Dialog::Queues),
+            Action::MoveTo(queue) => self.manager.move_to_queue(self.selected?, queue),
             Action::Grab => {
                 self.error = None;
                 self.dialog = Some(Dialog::Grab);
@@ -967,13 +1176,20 @@ impl App {
         let request = NewDownload {
             url: url.to_owned(),
             headers,
-            dir: self.settings.download_dir.clone(),
+            dir: self
+                .add_dir
+                .clone()
+                .unwrap_or_else(|| self.settings.download_dir.clone()),
             sha256: (!sha256.is_empty()).then(|| sha256.to_owned()),
+            queue: self.add_queue,
+            only_files: chosen_files(self.contents.as_deref()),
             ..NewDownload::default()
         };
         match self.manager.add(request) {
             Ok(id) => {
                 self.url.clear();
+                self.contents = None;
+                self.add_dir = None;
                 self.sha256.clear();
                 self.user.clear();
                 self.password.clear();
@@ -991,6 +1207,10 @@ impl App {
             .items
             .iter()
             .filter(|item| self.category.contains(item))
+            .filter(|item| {
+                self.queue_filter
+                    .is_none_or(|queue| self.settings.queue_of(item.queue) == queue)
+            })
             .collect();
         match self.sort {
             Sort::Added => {}
@@ -1038,6 +1258,7 @@ impl App {
                 Dialog::Ffmpeg => self.ffmpeg_dialog(t),
                 Dialog::Customize => self.customize_dialog(t),
                 Dialog::Grab => self.grab_dialog(t),
+                Dialog::Queues => self.queues_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -1080,13 +1301,17 @@ impl App {
                 entry(t.resume, Action::Resume),
                 None,
                 entry(t.open_folder, Action::OpenFolder),
-            ],
+            ]
+            .into_iter()
+            .chain(self.move_entries(t))
+            .collect(),
             Menu::Downloads => vec![
                 entry(t.resume_all, Action::ResumeAll),
                 entry(t.stop_all, Action::StopAll),
                 None,
                 entry(t.delete_completed, Action::DeleteCompleted),
                 None,
+                entry(t.queues_menu, Action::Queues),
                 entry(t.options, Action::Options),
             ],
             Menu::View => {
@@ -1108,6 +1333,28 @@ impl App {
             }
             Menu::Help => vec![entry(t.about, Action::About)],
         }
+    }
+
+    /// "Move to" entries of the File menu: one per queue the selected
+    /// download is not in, once there is more than the main queue.
+    fn move_entries(&self, t: &'static Text) -> Vec<Option<(String, Action)>> {
+        if self.settings.queues.is_empty() {
+            return Vec::new();
+        }
+        let current = self
+            .selected_item()
+            .map(|item| self.settings.queue_of(item.queue));
+        let moves = self
+            .queue_choices(t)
+            .into_iter()
+            .filter(|choice| Some(choice.id) != current)
+            .map(|choice| {
+                Some((
+                    format!("{} {}", t.move_to, choice.name),
+                    Action::MoveTo(choice.id),
+                ))
+            });
+        std::iter::once(None).chain(moves).collect()
     }
 
     fn menu_overlay(&self, menu: Menu, t: &'static Text) -> Element<'_, Message> {
@@ -1308,9 +1555,27 @@ impl App {
                 .width(Fill)
                 .into()
         });
+        let queue_entry = |label: String, queue: Option<u32>| -> Element<'_, Message> {
+            button(text(label).size(13))
+                .on_press(Message::FilterQueue(queue))
+                .style(flat_button(self.queue_filter == queue))
+                .padding(Padding {
+                    left: 26.0,
+                    ..Padding::from([3, 8])
+                })
+                .width(Fill)
+                .into()
+        };
+        let queues = std::iter::once(queue_entry(t.queue_all.to_owned(), None)).chain(
+            self.queue_choices(t)
+                .into_iter()
+                .map(|choice| queue_entry(choice.name, Some(choice.id))),
+        );
         column![
             container(text(t.categories).size(13)).padding([6, 8]),
             column(entries),
+            container(text(t.queues).size(13)).padding([10, 8]),
+            scrollable(column(queues)),
         ]
         .width(230)
         .into()
@@ -1363,11 +1628,15 @@ impl App {
             None => self.error.as_deref().or(failure),
             Some(_) => failure,
         };
-        let held = self
-            .settings
-            .schedule
-            .is_some_and(|s| !s.contains(self.minute))
-            && self.items.iter().any(|item| item.status == Status::Queued);
+        let held = self.items.iter().any(|item| {
+            let queue = self.settings.queue_of(item.queue);
+            item.status == Status::Queued
+                && self
+                    .settings
+                    .queue_limits(queue)
+                    .1
+                    .is_some_and(|schedule| !schedule.contains(self.minute))
+        });
         let left = match problem {
             Some(problem) => text(problem).size(12).style(text::danger),
             // Queued downloads held back by the schedule deserve a word.
@@ -1422,6 +1691,63 @@ impl App {
             .spacing(12),
         ]
         .spacing(8);
+
+        // A torrent: its files can be listed and picked.
+        if dm_core::is_torrent_link(self.url.trim()) {
+            let label = if self.listing.is_some() {
+                t.listing
+            } else {
+                t.choose_content
+            };
+            content = content.push(
+                button(text(label).size(13))
+                    .on_press_maybe(self.listing.is_none().then_some(Message::ListContents))
+                    .style(button::secondary)
+                    .padding([4, 10]),
+            );
+        }
+        if let Some(files) = &self.contents {
+            let files = files.iter().enumerate().map(|(index, (file, ticked))| {
+                let label = format!("{}  ({})", file.name, format_bytes(file.size, &t.units));
+                checkbox(*ticked)
+                    .label(label)
+                    .text_size(13)
+                    .on_toggle(move |ticked| Message::ContentTick(index, ticked))
+                    .into()
+            });
+            content = content.push(scrollable(column(files).spacing(4).width(Fill)).height(110));
+        }
+
+        let folder = self.add_dir.as_ref().unwrap_or(&self.settings.download_dir);
+        content = content.push(text(t.save_to).size(13)).push(
+            row![
+                text(folder.display().to_string())
+                    .size(13)
+                    .wrapping(text::Wrapping::Glyph)
+                    .width(Fill),
+                button(text(t.change).size(13))
+                    .on_press(Message::BrowseAdd)
+                    .style(button::secondary)
+                    .padding([4, 10]),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        );
+        if !self.settings.queues.is_empty() {
+            let choices = self.queue_choices(t);
+            let current = choices
+                .iter()
+                .find(|choice| choice.id == self.add_queue)
+                .cloned();
+            content = content.push(
+                row![
+                    text(t.queue).size(13).width(Fill),
+                    pick_list(choices, current, Message::AddQueuePicked).text_size(13),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
         if let Some(error) = &self.error {
             content = content.push(text(error).size(13).style(text::danger));
         }
@@ -1440,6 +1766,85 @@ impl App {
                 .spacing(8),
             )
             .into()
+    }
+
+    fn queues_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let title = |content: &'static str| text(content).size(12).style(text::secondary);
+        let header = row![
+            title(t.queue_name).width(Fill),
+            title(t.queue_at_once).width(64),
+            title(t.queue_hours).width(214),
+            space::horizontal().width(34),
+        ]
+        .spacing(8);
+        let line = |id: u32, name: Element<'static, Message>, limits: (usize, Option<Schedule>)| {
+            let (at_once, schedule) = limits;
+            let mut line = row![
+                container(name).width(Fill),
+                pick_list(CONCURRENT_CHOICES, Some(at_once), move |count| {
+                    Message::QueueConcurrent(id, count)
+                })
+                .text_size(13)
+                .width(64),
+                checkbox(schedule.is_some()).on_toggle(move |on| Message::QueueSchedule(id, on)),
+                pick_list(
+                    Hour::ALL,
+                    schedule.map(|s| Hour::of(s.start)),
+                    move |hour| { Message::QueueStart(id, hour) }
+                )
+                .text_size(13)
+                .width(86),
+                pick_list(Hour::ALL, schedule.map(|s| Hour::of(s.stop)), move |hour| {
+                    Message::QueueStop(id, hour)
+                })
+                .text_size(13)
+                .width(86),
+            ]
+            .spacing(8)
+            .align_y(Center);
+            line = if id == 0 {
+                line.push(space::horizontal().width(34))
+            } else {
+                line.push(
+                    button(text("✕").size(13))
+                        .on_press(Message::QueueRemove(id))
+                        .style(button::secondary)
+                        .padding([4, 10])
+                        .width(34),
+                )
+            };
+            line
+        };
+        let main = line(
+            0,
+            text(t.queue_main).size(13).into(),
+            self.settings.queue_limits(0),
+        );
+        let named = self.settings.queues.iter().map(|queue| {
+            let id = queue.id;
+            let name = text_input("", &queue.name)
+                .on_input(move |name| Message::QueueName(id, name))
+                .size(13);
+            // The element must not borrow the queue: rebuild it from a copy.
+            let name: Element<'static, Message> = Element::from(name).map(|message| message);
+            line(id, name, self.settings.queue_limits(id)).into()
+        });
+        column![
+            text(t.queues).size(16),
+            header,
+            main,
+            column(named).spacing(8),
+            row![
+                button(text(t.queue_new).size(13))
+                    .on_press(Message::QueueAdd)
+                    .style(button::secondary)
+                    .padding([6, 16]),
+                space::horizontal(),
+                close_button(t),
+            ],
+        ]
+        .spacing(10)
+        .into()
     }
 
     fn ffmpeg_dialog(&self, t: &'static Text) -> Element<'_, Message> {
@@ -1522,6 +1927,15 @@ impl App {
                 label(t.speed_limit),
                 text_input(t.no_limit, &self.limit)
                     .on_input(Message::LimitChanged)
+                    .size(13)
+                    .width(90),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            row![
+                label(t.upload_limit),
+                text_input(t.no_limit, &self.upload_limit)
+                    .on_input(Message::UploadLimitChanged)
                     .size(13)
                     .width(90),
             ]
@@ -1732,6 +2146,8 @@ mod tests {
             downloaded: 1024 * 1024,
             total: Some(11 * 1024 * 1024),
             speed: 1024 * 1024,
+            upload_speed: 0,
+            queue: 0,
             error: None,
             path: None,
         }
@@ -1769,6 +2185,19 @@ mod tests {
         let list = "first: https://a.org/1.bin\nftp://b.org/2.bin \"https://a.org/1.bin\"\nnothing here\nhttps://";
         assert_eq!(links_in(list), ["https://a.org/1.bin", "ftp://b.org/2.bin"]);
         assert!(links_in("no link, binary \0 junk").is_empty());
+    }
+
+    #[test]
+    fn only_a_partial_choice_of_torrent_files_is_recorded() {
+        let file = |name: &str| TorrentFile {
+            name: name.into(),
+            size: 1,
+        };
+        assert_eq!(chosen_files(None), None);
+        let all = [(file("a"), true), (file("b"), true)];
+        assert_eq!(chosen_files(Some(&all)), None);
+        let some = [(file("a"), false), (file("b"), true), (file("c"), true)];
+        assert_eq!(chosen_files(Some(&some)), Some(vec![1, 2]));
     }
 
     #[test]

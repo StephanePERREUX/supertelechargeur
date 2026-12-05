@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use librqbit::limits::LimitsConfig;
-use librqbit::{AddTorrent, AddTorrentOptions, DhtSessionConfig, Session, SessionOptions};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, Session, SessionOptions,
+};
+use reqwest::Client;
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +27,19 @@ pub(crate) enum Source {
     Magnet(String),
     /// The bytes of a `.torrent` file.
     File(Vec<u8>),
+}
+
+/// One file of a torrent, as offered for selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentFile {
+    /// Path inside the torrent.
+    pub name: String,
+    pub size: u64,
+}
+
+/// Whether `url` plainly names a torrent: a magnet link or a `.torrent` file.
+pub fn is_torrent_link(url: &str) -> bool {
+    is_magnet(url) || is_torrent_file(url, None)
 }
 
 pub(crate) fn is_magnet(url: &str) -> bool {
@@ -68,14 +84,11 @@ fn failed(error: impl std::fmt::Display) -> Error {
     Error::Torrent(format!("{error:#}"))
 }
 
-pub(crate) async fn download(
-    source: Source,
-    opts: &DownloadOptions,
-    progress: &Arc<Progress>,
-    cancel: &CancellationToken,
-) -> Result<PathBuf> {
+/// A session for one download: nothing is remembered between runs (the
+/// queue does that) and no port is opened for incoming connections.
+async fn session(opts: &DownloadOptions) -> Result<Arc<Session>> {
     fs::create_dir_all(&opts.dir).await?;
-    let limit = opts.limiter.as_ref().map_or(0, |limiter| limiter.rate());
+    let limit = |bytes: u64| NonZeroU32::new(bytes.min(u32::MAX as u64) as u32);
     let session_options = SessionOptions {
         dht: opts.torrent_discovery.then(|| DhtSessionConfig {
             persistence: None,
@@ -83,24 +96,101 @@ pub(crate) async fn download(
         }),
         disable_trackers: !opts.torrent_discovery,
         disable_local_service_discovery: !opts.torrent_discovery,
-        // Nothing is remembered between runs: the queue does that.
         persistence: None,
         fastresume: false,
-        // Outgoing connections only.
         listen: None,
         ratelimits: LimitsConfig {
-            download_bps: NonZeroU32::new(limit.min(u32::MAX as u64) as u32),
-            upload_bps: None,
+            download_bps: limit(opts.limiter.as_ref().map_or(0, |limiter| limiter.rate())),
+            upload_bps: limit(opts.upload_limit),
         },
         ..SessionOptions::default()
     };
-    let session = Session::new_with_opts(opts.dir.clone(), session_options)
+    Session::new_with_opts(opts.dir.clone(), session_options)
         .await
-        .map_err(failed)?;
+        .map_err(failed)
+}
+
+fn add_options(opts: &DownloadOptions) -> AddTorrentOptions {
+    AddTorrentOptions {
+        // Files left by an earlier attempt are checked and completed.
+        overwrite: true,
+        initial_peers: (!opts.peers.is_empty()).then(|| opts.peers.clone()),
+        only_files: opts.only_files.clone(),
+        ..AddTorrentOptions::default()
+    }
+}
+
+/// Lists the files of the torrent `opts.url` stands for (a magnet link, or
+/// the address of a `.torrent` file), in the order `only_files` counts them.
+/// For a magnet link this waits for a peer to send the description.
+pub async fn torrent_contents(
+    client: &Client,
+    opts: &DownloadOptions,
+    cancel: &CancellationToken,
+) -> Result<Vec<TorrentFile>> {
+    let listing = async {
+        let source = if is_magnet(&opts.url) {
+            Source::Magnet(opts.url.clone())
+        } else if let Some(file) = local_file(&opts.url) {
+            Source::File(fs::read(file).await?)
+        } else {
+            let response = opts.get_url(client, &opts.url).send().await?;
+            Source::File(response.error_for_status()?.bytes().await?.to_vec())
+        };
+        let session = session(opts).await?;
+        let listed = session
+            .add_torrent(
+                source.torrent(),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..add_options(opts)
+                }),
+            )
+            .await;
+        session.stop().await;
+        let AddTorrentResponse::ListOnly(listed) = listed.map_err(failed)? else {
+            return Err(failed("the torrent could not be read"));
+        };
+        Ok(listed
+            .info
+            .iter_file_details()
+            .map(|file| TorrentFile {
+                name: file
+                    .filename
+                    .to_pathbuf()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                size: file.len,
+            })
+            .collect())
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        files = listing => files,
+    }
+}
+
+impl Source {
+    fn torrent(&self) -> AddTorrent<'_> {
+        match self {
+            Source::Magnet(link) => AddTorrent::from_url(link.as_str()),
+            Source::File(bytes) => AddTorrent::from_bytes(bytes.clone()),
+        }
+    }
+}
+
+pub(crate) async fn download(
+    source: Source,
+    opts: &DownloadOptions,
+    progress: &Arc<Progress>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let session = session(opts).await?;
     let outcome = tokio::select! {
         _ = cancel.cancelled() => Err(Error::Cancelled),
         outcome = run(&session, source, opts, progress) => outcome,
     };
+    progress.set_upload_speed(0);
     session.stop().await;
     outcome
 }
@@ -111,19 +201,9 @@ async fn run(
     opts: &DownloadOptions,
     progress: &Progress,
 ) -> Result<PathBuf> {
-    let torrent = match &source {
-        Source::Magnet(link) => AddTorrent::from_url(link.as_str()),
-        Source::File(bytes) => AddTorrent::from_bytes(bytes.clone()),
-    };
-    let add_options = AddTorrentOptions {
-        // Files left by an earlier attempt are checked and completed.
-        overwrite: true,
-        initial_peers: (!opts.peers.is_empty()).then(|| opts.peers.clone()),
-        ..AddTorrentOptions::default()
-    };
     // For a magnet link this waits for a peer to send the description.
     let handle = session
-        .add_torrent(torrent, Some(add_options))
+        .add_torrent(source.torrent(), Some(add_options(opts)))
         .await
         .map_err(failed)?
         .into_handle()
@@ -150,6 +230,11 @@ async fn run(
         let stats = handle.stats();
         progress.set_total(stats.total_bytes);
         progress.set_downloaded(stats.progress_bytes);
+        let megabytes = stats
+            .live
+            .as_ref()
+            .map_or(0.0, |live| live.upload_speed.mbps);
+        progress.set_upload_speed((megabytes * 1024.0 * 1024.0) as u64);
         if let Some(error) = stats.error {
             return Err(failed(error));
         }

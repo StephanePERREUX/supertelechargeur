@@ -53,3 +53,7 @@ dm https://exemple.org/docs/ --grab --depth 2 --ext pdf,zip
 Pendant un téléchargement, les morceaux déjà reçus sont partagés avec les
 autres pairs, comme le veut le protocole ; le partage s'arrête quand le
 téléchargement est terminé. Aucun port n'est ouvert aux connexions entrantes.
+
+## Licence
+
+[MIT](LICENSE).

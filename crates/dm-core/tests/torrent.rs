@@ -32,7 +32,14 @@ async fn seed(path: &Path) -> (Arc<Session>, CreateTorrentResult, SocketAddr) {
         .await
         .unwrap();
     let (torrent, _handle) = session
-        .create_and_serve_torrent(path, CreateTorrentOptions::default())
+        .create_and_serve_torrent(
+            path,
+            CreateTorrentOptions {
+                // Small pieces, so that small files span several of them.
+                piece_length: Some(32 * 1024),
+                ..CreateTorrentOptions::default()
+            },
+        )
         .await
         .unwrap();
     let port = session.listen_addr().unwrap().port();
@@ -111,5 +118,55 @@ async fn magnet_link_of_one_file_saves_that_file_and_resumes() {
 
     assert_eq!(path, dir.path().join("song.bin"));
     assert!(std::fs::read(&path).unwrap() == *data);
+    seeder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn torrent_contents_can_be_listed_and_chosen() {
+    let source = tempfile::tempdir().unwrap();
+    let album = source.path().join("album");
+    std::fs::create_dir_all(album.join("extras")).unwrap();
+    let (first, second) = (payload(900_000), payload(400_000));
+    std::fs::write(album.join("one.bin"), &*first).unwrap();
+    std::fs::write(album.join("extras").join("two.bin"), &*second).unwrap();
+    let (seeder, torrent, peer) = seed(&album).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(torrent.as_magnet().to_string(), dir.path(), peer);
+    let client = default_client().unwrap();
+
+    let cancel = CancellationToken::new();
+    let listing = dm_core::torrent_contents(&client, &opts, &cancel);
+    let mut files = tokio::time::timeout(Duration::from_secs(60), listing)
+        .await
+        .expect("the listing did not arrive in time")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "listing writes nothing"
+    );
+    let wanted = files
+        .iter()
+        .position(|file| file.name == "extras/two.bin")
+        .unwrap();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    let seen: Vec<(&str, u64)> = files
+        .iter()
+        .map(|file| (file.name.as_str(), file.size))
+        .collect();
+    assert_eq!(seen, [("extras/two.bin", 400_000), ("one.bin", 900_000)]);
+
+    opts.only_files = Some(vec![wanted]);
+    let fetching = download(&client, &opts, Arc::default(), CancellationToken::new());
+    let path = tokio::time::timeout(Duration::from_secs(60), fetching)
+        .await
+        .expect("the torrent did not finish in time")
+        .unwrap();
+
+    assert_eq!(path, dir.path().join("album"));
+    assert!(std::fs::read(path.join("extras").join("two.bin")).unwrap() == *second);
+    // The other file was not asked for: at most the piece it shares.
+    let other = std::fs::read(path.join("one.bin")).unwrap_or_default();
+    assert!(other != *first, "the whole torrent was downloaded");
     seeder.stop().await;
 }

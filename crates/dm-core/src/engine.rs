@@ -81,6 +81,12 @@ pub struct DownloadOptions {
     /// BitTorrent: look for peers (trackers, DHT, local network). Without
     /// it only `peers` are used.
     pub torrent_discovery: bool,
+    /// BitTorrent: the files of the torrent to download, by position in
+    /// [`crate::torrent_contents`]; `None` for all of them.
+    pub only_files: Option<Vec<usize>>,
+    /// BitTorrent: cap on what is sent to other peers, in bytes per second;
+    /// 0 for none.
+    pub upload_limit: u64,
 }
 
 impl DownloadOptions {
@@ -96,6 +102,8 @@ impl DownloadOptions {
             limiter: None,
             peers: Vec::new(),
             torrent_discovery: true,
+            only_files: None,
+            upload_limit: 0,
         }
     }
 
@@ -119,6 +127,7 @@ pub struct Progress {
     downloaded: AtomicU64,
     total: AtomicU64,
     path: Mutex<Option<PathBuf>>,
+    upload_speed: AtomicU64,
 }
 
 impl Progress {
@@ -151,6 +160,15 @@ impl Progress {
     }
 
     /// Where the finished file will be; `None` until the name has been settled.
+    /// Bytes per second being sent to other peers (BitTorrent only).
+    pub fn upload_speed(&self) -> u64 {
+        self.upload_speed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_upload_speed(&self, speed: u64) {
+        self.upload_speed.store(speed, Ordering::Relaxed);
+    }
+
     pub fn path(&self) -> Option<PathBuf> {
         self.path.lock().unwrap().clone()
     }

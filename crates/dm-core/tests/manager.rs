@@ -421,3 +421,120 @@ async fn command_runs_on_each_finished_download() {
     );
     assert!(list[1].path.as_ref().unwrap().is_file());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_queues_have_their_own_limits_and_hours() {
+    use dm_core::{Queue, Schedule};
+    let data = payload(4 * 1024 * 1024);
+    let server = serve(data.clone(), slow()).await;
+    let (db, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let manager = open(db.path(), dir.path(), 1);
+    let mut settings = manager.settings();
+    let night = Queue {
+        id: settings.free_queue_id(),
+        name: "Night".into(),
+        max_concurrent: 1,
+        schedule: Some(Schedule {
+            start: 22 * 60,
+            stop: 6 * 60,
+        }),
+    };
+    settings.queues.push(night.clone());
+    let big = Queue {
+        id: settings.free_queue_id(),
+        name: "Big files".into(),
+        max_concurrent: 2,
+        schedule: None,
+    };
+    settings.queues.push(big.clone());
+    assert_eq!((night.id, big.id), (1, 2));
+    manager.set_settings(settings.clone());
+    manager.apply_schedule(12 * 60);
+
+    let add = |name: &str, queue: u32| {
+        let mut request = request(server.url(name), dir.path());
+        request.queue = queue;
+        manager.add(request).unwrap()
+    };
+    let (main_a, main_b) = (add("main-a.bin", 0), add("main-b.bin", 0));
+    let nightly = add("night.bin", night.id);
+    let (big_a, big_b, big_c) = (
+        add("big-a.bin", big.id),
+        add("big-b.bin", big.id),
+        add("big-c.bin", big.id),
+    );
+
+    let status = |list: &[dm_core::DownloadInfo], id: i64| {
+        list.iter().find(|item| item.id == id).unwrap().status
+    };
+    let list = wait_until(
+        &manager,
+        |_| {},
+        |list| {
+            list.iter()
+                .filter(|item| item.status == Status::Running)
+                .count()
+                == 3
+        },
+    )
+    .await;
+    // One of the main queue, two of the big one, none of the closed one.
+    assert_eq!(status(&list, main_a), Status::Running);
+    assert_eq!(status(&list, main_b), Status::Queued);
+    assert_eq!(status(&list, nightly), Status::Queued);
+    assert_eq!(
+        (status(&list, big_a), status(&list, big_b)),
+        (Status::Running, Status::Running)
+    );
+    assert_eq!(status(&list, big_c), Status::Queued);
+    assert_eq!(
+        list.iter().find(|item| item.id == big_c).unwrap().queue,
+        big.id
+    );
+
+    // Night falls: the night queue opens, the others carry on.
+    manager.apply_schedule(23 * 60);
+    let list = wait_until(
+        &manager,
+        |_| {},
+        |list| status(list, nightly) == Status::Running,
+    )
+    .await;
+    assert_eq!(status(&list, main_a), Status::Running);
+
+    // Moving a waiting download to a queue with room starts it; the choice
+    // survives a restart of the app.
+    manager.move_to_queue(main_b, night.id);
+    manager.pause(nightly);
+    let list = wait_until(
+        &manager,
+        |_| {},
+        |list| status(list, main_b) == Status::Running,
+    )
+    .await;
+    assert_eq!(
+        list.iter().find(|item| item.id == main_b).unwrap().queue,
+        night.id
+    );
+
+    // A queue that is deleted hands its downloads to the main one.
+    settings.queues.retain(|queue| queue.id != big.id);
+    manager.set_settings(settings);
+    let list = manager.list();
+    assert_eq!(list.iter().find(|item| item.id == big_c).unwrap().queue, 0);
+    assert_eq!(
+        status(&list, big_c),
+        Status::Queued,
+        "the main queue is full"
+    );
+    manager.shutdown().await;
+
+    let reopened = open(db.path(), dir.path(), 1);
+    let list = reopened.list();
+    assert_eq!(
+        list.iter().find(|item| item.id == main_b).unwrap().queue,
+        night.id
+    );
+    assert_eq!(list.iter().find(|item| item.id == big_a).unwrap().queue, 0);
+    reopened.shutdown().await;
+}

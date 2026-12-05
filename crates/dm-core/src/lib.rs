@@ -28,9 +28,9 @@ pub use grab::{GrabOptions, GrabProgress, GrabbedFile, grab};
 pub use kind::FileKind;
 pub use limiter::RateLimiter;
 pub use manager::{
-    APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status, data_dir,
+    APP_NAME, DownloadInfo, Manager, NewDownload, Queue, Schedule, Settings, Status, data_dir,
     database_path, default_download_dir, enqueue,
 };
 pub use reqwest::Client;
 pub use tokio_util::sync::CancellationToken;
-pub use torrent::local_torrent_url;
+pub use torrent::{TorrentFile, is_torrent_link, local_torrent_url, torrent_contents};
