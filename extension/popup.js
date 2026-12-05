@@ -197,3 +197,17 @@ if (typeof document !== "undefined") {
   load();
   loadMedia();
 }
+
+// ----- Access to websites ---------------------------------------------------
+// Firefox leaves it to the user; Chrome grants it when the extension is
+// installed. Without it no video is noticed and no cookie can be passed on.
+
+const ALL_SITES = { origins: ["<all_urls>"] };
+const access = document.getElementById("access");
+api.permissions.contains(ALL_SITES).then((granted) => {
+  access.style.display = granted ? "none" : "block";
+});
+document.getElementById("grant").addEventListener("click", async () => {
+  // Must be asked straight from the click.
+  if (await api.permissions.request(ALL_SITES)) access.style.display = "none";
+});

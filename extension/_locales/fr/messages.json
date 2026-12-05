@@ -64,5 +64,11 @@
   },
   "linksBlocked": {
     "message": "Cette page ne peut pas être lue."
+  },
+  "accessWhy": {
+    "message": "Sans accès aux sites, les vidéos ne sont pas détectées et les connexions aux sites ne sont pas transmises."
+  },
+  "accessGrant": {
+    "message": "Autoriser l'accès aux sites"
   }
 }
