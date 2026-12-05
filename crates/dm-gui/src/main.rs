@@ -7,10 +7,10 @@ mod icons;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dm_core::{APP_NAME, DownloadInfo, Manager, NewDownload, Settings, Status};
+use dm_core::{APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status};
 use iced::widget::{
-    button, center, column, container, mouse_area, opaque, pick_list, row, rule, scrollable, space,
-    stack, svg, text, text_input,
+    button, center, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
+    scrollable, space, stack, svg, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Padding, Subscription, Task, Theme};
 
@@ -70,6 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = iced::application(boot, App::update, App::view)
         .title(APP_NAME)
         .subscription(App::subscription)
+        .theme(App::theme)
         .window_size((1010.0, 690.0))
         .run();
 
@@ -233,6 +234,73 @@ enum Message {
     LanguagePicked(Language),
     Browse,
     FolderPicked(Option<PathBuf>),
+    ClipboardRead(Option<String>),
+    UserChanged(String),
+    PasswordChanged(String),
+    DarkToggled(bool),
+    ScheduleToggled(bool),
+    ScheduleStart(Hour),
+    ScheduleStop(Hour),
+}
+
+/// An hour of the day, as offered by the schedule pickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hour(u8);
+
+impl Hour {
+    const ALL: [Hour; 24] = {
+        let mut hours = [Hour(0); 24];
+        let mut hour = 0;
+        while hour < 24 {
+            hours[hour] = Hour(hour as u8);
+            hour += 1;
+        }
+        hours
+    };
+
+    fn of(minute: u16) -> Self {
+        Hour((minute / 60 % 24) as u8)
+    }
+
+    fn minutes(self) -> u16 {
+        self.0 as u16 * 60
+    }
+}
+
+impl std::fmt::Display for Hour {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:02}:00", self.0)
+    }
+}
+
+/// Local time of day in minutes since midnight.
+fn local_minute() -> u16 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    (now.hour() * 60 + now.minute()) as u16
+}
+
+fn is_link(text: &str) -> bool {
+    (text.starts_with("http://") || text.starts_with("https://"))
+        && !text.contains(char::is_whitespace)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let group = chunk.iter().enumerate().fold(0u32, |group, (i, byte)| {
+            group | (*byte as u32) << (16 - 8 * i)
+        });
+        for position in 0..4 {
+            if position <= chunk.len() {
+                encoded.push(ALPHABET[(group >> (18 - 6 * position) & 63) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
 }
 
 struct App {
@@ -248,6 +316,10 @@ struct App {
     dialog: Option<Dialog>,
     url: String,
     sha256: String,
+    user: String,
+    password: String,
+    /// Local time of day at the last refresh, in minutes.
+    minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
     limit: String,
     error: Option<String>,
@@ -273,8 +345,19 @@ impl App {
             dialog: None,
             url: String::new(),
             sha256: String::new(),
+            user: String::new(),
+            password: String::new(),
+            minute: local_minute(),
             limit,
             error: None,
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        if self.settings.dark {
+            Theme::Dark
+        } else {
+            Theme::Light
         }
     }
 
@@ -307,7 +390,11 @@ impl App {
         let t = self.language.text();
         match message {
             // Downloads sent by the browser extension arrive through the database.
-            Message::Tick => self.manager.poll_external(),
+            Message::Tick => {
+                self.minute = local_minute();
+                self.manager.apply_schedule(self.minute);
+                self.manager.poll_external();
+            }
             Message::ToggleMenu(menu) => {
                 self.menu = (self.menu != Some(menu)).then_some(menu);
             }
@@ -347,6 +434,41 @@ impl App {
                 self.settings.language = language.code().to_owned();
                 self.manager.set_settings(self.settings.clone());
             }
+            Message::ClipboardRead(content) => {
+                // Offer the copied link, as long as nothing was typed yet.
+                let link = content.as_deref().map(str::trim).filter(|c| is_link(c));
+                if let Some(link) = link
+                    && self.dialog == Some(Dialog::Add)
+                    && self.url.is_empty()
+                {
+                    self.url = link.to_owned();
+                }
+            }
+            Message::UserChanged(user) => self.user = user,
+            Message::PasswordChanged(password) => self.password = password,
+            Message::DarkToggled(dark) => {
+                self.settings.dark = dark;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::ScheduleToggled(enabled) => {
+                self.settings.schedule = enabled.then_some(Schedule {
+                    start: 22 * 60,
+                    stop: 6 * 60,
+                });
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::ScheduleStart(hour) => {
+                if let Some(schedule) = &mut self.settings.schedule {
+                    schedule.start = hour.minutes();
+                    self.manager.set_settings(self.settings.clone());
+                }
+            }
+            Message::ScheduleStop(hour) => {
+                if let Some(schedule) = &mut self.settings.schedule {
+                    schedule.stop = hour.minutes();
+                    self.manager.set_settings(self.settings.clone());
+                }
+            }
             Message::Browse => {
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_title(t.choose_folder)
@@ -380,6 +502,7 @@ impl App {
             Action::AddUrl => {
                 self.error = None;
                 self.dialog = Some(Dialog::Add);
+                return Some(iced::clipboard::read().map(Message::ClipboardRead));
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
@@ -421,7 +544,7 @@ impl App {
         let t = self.language.text();
         let url = self.url.trim();
         let sha256 = self.sha256.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if !is_link(url) {
             self.error = Some(t.bad_link.into());
             return;
         }
@@ -431,8 +554,15 @@ impl App {
             self.error = Some(t.bad_sha256.into());
             return;
         }
+        let mut headers = Vec::new();
+        if !self.user.is_empty() {
+            let credentials = format!("{}:{}", self.user, self.password);
+            let value = format!("Basic {}", base64(credentials.as_bytes()));
+            headers.push(("Authorization".to_owned(), value));
+        }
         let request = NewDownload {
             url: url.to_owned(),
+            headers,
             dir: self.settings.download_dir.clone(),
             sha256: (!sha256.is_empty()).then(|| sha256.to_owned()),
             ..NewDownload::default()
@@ -441,6 +571,8 @@ impl App {
             Ok(id) => {
                 self.url.clear();
                 self.sha256.clear();
+                self.user.clear();
+                self.password.clear();
                 self.error = None;
                 self.dialog = None;
                 self.selected = Some(id);
@@ -713,8 +845,15 @@ impl App {
             None => self.error.as_deref().or(failure),
             Some(_) => failure,
         };
+        let held = self
+            .settings
+            .schedule
+            .is_some_and(|s| !s.contains(self.minute))
+            && self.items.iter().any(|item| item.status == Status::Queued);
         let left = match problem {
             Some(problem) => text(problem).size(12).style(text::danger),
+            // Queued downloads held back by the schedule deserve a word.
+            None if held => text(t.schedule_waiting).size(12),
             None => text(format!("{} {}", self.items.len(), t.downloads)).size(12),
         };
         let speed: u64 = self.items.iter().map(|item| item.speed).sum();
@@ -743,6 +882,26 @@ impl App {
                 .on_input(Message::Sha256Changed)
                 .on_submit(Message::SubmitAdd)
                 .padding(8),
+            row![
+                column![
+                    text(t.user).size(13),
+                    text_input("", &self.user)
+                        .on_input(Message::UserChanged)
+                        .on_submit(Message::SubmitAdd)
+                        .padding(8),
+                ]
+                .spacing(8),
+                column![
+                    text(t.password).size(13),
+                    text_input("", &self.password)
+                        .secure(true)
+                        .on_input(Message::PasswordChanged)
+                        .on_submit(Message::SubmitAdd)
+                        .padding(8),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
         ]
         .spacing(8);
         if let Some(error) = &self.error {
@@ -766,6 +925,7 @@ impl App {
     }
 
     fn options_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let schedule = self.settings.schedule;
         let label = |content: &'static str| text(content).size(13).width(Fill);
         let line = |name: &'static str, control: Element<'static, Message>| {
             row![label(name), control].spacing(8).align_y(Center)
@@ -822,6 +982,33 @@ impl App {
                     .text_size(13)
                     .into()
             ),
+            rule::horizontal(1),
+            row![
+                checkbox(schedule.is_some())
+                    .label(t.schedule_only)
+                    .text_size(13)
+                    .on_toggle(Message::ScheduleToggled),
+                space::horizontal(),
+                pick_list(
+                    Hour::ALL,
+                    schedule.map(|s| Hour::of(s.start)),
+                    Message::ScheduleStart
+                )
+                .text_size(13),
+                text(t.and).size(13),
+                pick_list(
+                    Hour::ALL,
+                    schedule.map(|s| Hour::of(s.stop)),
+                    Message::ScheduleStop
+                )
+                .text_size(13),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            checkbox(self.settings.dark)
+                .label(t.dark_theme)
+                .text_size(13)
+                .on_toggle(Message::DarkToggled),
             row![space::horizontal(), close_button(t)],
         ]
         .spacing(12)
@@ -980,6 +1167,24 @@ mod tests {
             error: None,
             path: None,
         }
+    }
+
+    #[test]
+    fn encodes_credentials_and_recognises_links() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(
+            base64(b"Aladdin:open sesame"),
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert!(is_link("https://example.org/a.zip"));
+        assert!(!is_link("see https://example.org"));
+        assert!(!is_link("https://example.org/a b"));
+        assert!(!is_link("ftp://example.org/a"));
+        assert_eq!(Hour::of(22 * 60).to_string(), "22:00");
+        assert_eq!(Hour::ALL[23].minutes(), 23 * 60);
     }
 
     #[test]

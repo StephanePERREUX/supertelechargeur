@@ -130,6 +130,14 @@ pub struct Text {
     pub cannot_add: &'static str,
     pub cannot_open_folder: &'static str,
 
+    // Later additions
+    pub user: &'static str,
+    pub password: &'static str,
+    pub schedule_only: &'static str,
+    pub and: &'static str,
+    pub schedule_waiting: &'static str,
+    pub dark_theme: &'static str,
+
     /// Bytes, then each power of 1024.
     pub units: [&'static str; 5],
 }
@@ -203,6 +211,13 @@ static ENGLISH: Text = Text {
     cannot_add: "Cannot add the download",
     cannot_open_folder: "Cannot open the folder",
 
+    user: "User name (optional)",
+    password: "Password",
+    schedule_only: "Only download between",
+    and: "and",
+    schedule_waiting: "Waiting for the scheduled time",
+    dark_theme: "Dark theme",
+
     units: ["B", "KB", "MB", "GB", "TB"],
 };
 
@@ -274,6 +289,13 @@ static FRENCH: Text = Text {
     bad_sha256: "Une somme SHA-256 comporte 64 caractères hexadécimaux",
     cannot_add: "Impossible d'ajouter le téléchargement",
     cannot_open_folder: "Impossible d'ouvrir le dossier",
+
+    user: "Identifiant (facultatif)",
+    password: "Mot de passe",
+    schedule_only: "Télécharger uniquement entre",
+    and: "et",
+    schedule_waiting: "En attente de l'horaire planifié",
+    dark_theme: "Thème sombre",
 
     units: ["o", "Ko", "Mo", "Go", "To"],
 };

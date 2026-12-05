@@ -269,3 +269,58 @@ async fn downloads_queued_by_another_process_are_adopted() {
     );
     assert!(std::fs::read(list[1].path.as_ref().unwrap()).unwrap() == *data);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_keeps_downloads_inside_its_window() {
+    use dm_core::Schedule;
+    let night = Schedule {
+        start: 22 * 60,
+        stop: 6 * 60,
+    };
+    assert!(night.contains(23 * 60) && night.contains(0) && night.contains(5 * 60 + 59));
+    assert!(!night.contains(6 * 60) && !night.contains(12 * 60) && !night.contains(21 * 60 + 59));
+    let morning = Schedule {
+        start: 600,
+        stop: 720,
+    };
+    assert!(morning.contains(600) && morning.contains(719) && !morning.contains(720));
+
+    let data = payload(4 * 1024 * 1024);
+    let total = data.len() as u64;
+    let server = serve(data.clone(), slow()).await;
+    let (db, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let manager = open(db.path(), dir.path(), 2);
+    let mut settings = manager.settings();
+    settings.schedule = Some(morning);
+    manager.set_settings(settings.clone());
+    manager.apply_schedule(100);
+
+    manager
+        .add(request(server.url("data.bin"), dir.path()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = manager.list()[0].clone();
+    assert_eq!(
+        (waiting.status, waiting.downloaded),
+        (Status::Queued, 0),
+        "too early"
+    );
+
+    manager.apply_schedule(650);
+    wait_until(&manager, |_| {}, |list| list[0].downloaded > total / 4).await;
+    manager.apply_schedule(720);
+    let list = wait_until(&manager, |_| {}, |list| list[0].status == Status::Queued).await;
+    assert_eq!(list[0].speed, 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = manager.list()[0].clone();
+    assert!(
+        stopped.status == Status::Queued && stopped.downloaded < total,
+        "window closed"
+    );
+
+    // Turning the schedule off lets it finish, from where it was.
+    settings.schedule = None;
+    manager.set_settings(settings);
+    let list = wait_until(&manager, |_| {}, |list| list[0].status == Status::Completed).await;
+    assert!(std::fs::read(list[0].path.as_ref().unwrap()).unwrap() == *data);
+}

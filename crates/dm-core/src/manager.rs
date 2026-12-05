@@ -58,6 +58,30 @@ pub struct Settings {
     /// Interface language code ("en", "fr"); empty follows the system.
     #[serde(default)]
     pub language: String,
+    /// When set, downloads only run inside this daily window.
+    #[serde(default)]
+    pub schedule: Option<Schedule>,
+    /// Dark interface.
+    #[serde(default)]
+    pub dark: bool,
+}
+
+/// A daily time window, in minutes since midnight. A window whose stop is
+/// before its start runs past midnight (22:00 to 06:00).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub start: u16,
+    pub stop: u16,
+}
+
+impl Schedule {
+    pub fn contains(&self, minute: u16) -> bool {
+        if self.start <= self.stop {
+            (self.start..self.stop).contains(&minute)
+        } else {
+            minute >= self.start || minute < self.stop
+        }
+    }
 }
 
 impl Settings {
@@ -68,6 +92,8 @@ impl Settings {
             speed_limit: 0,
             download_dir: download_dir.into(),
             language: String::new(),
+            schedule: None,
+            dark: false,
         }
     }
 }
@@ -152,6 +178,8 @@ struct Inner {
     settings: Settings,
     /// Highest download id already looked at by `poll_external`.
     seen: i64,
+    /// False while a schedule is keeping downloads from running.
+    window_open: bool,
     stopped: bool,
 }
 
@@ -314,6 +342,7 @@ impl Manager {
                 inner: Mutex::new(Inner {
                     db,
                     entries,
+                    window_open: settings.schedule.is_none(),
                     settings,
                     seen,
                     stopped: false,
@@ -363,6 +392,32 @@ impl Manager {
                 // Our own additions are in the database too.
                 if !inner.entries.iter().any(|known| known.id == entry.id) {
                     inner.entries.push(entry);
+                }
+            }
+        }
+        self.shared.schedule();
+    }
+
+    /// Tells the queue the local time of day, in minutes since midnight, so
+    /// it can follow the schedule: outside the window running downloads go
+    /// back to waiting, inside it they start again. Call it regularly.
+    pub fn apply_schedule(&self, minute: u16) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let open = inner.settings.schedule.is_none_or(|s| s.contains(minute));
+            if open != inner.window_open {
+                inner.window_open = open;
+                if !open {
+                    for index in 0..inner.entries.len() {
+                        let entry = &mut inner.entries[index];
+                        if entry.status == Status::Running {
+                            entry.status = Status::Queued;
+                            if let Some(task) = &entry.task {
+                                task.cancel.cancel();
+                            }
+                            inner.persist(&inner.entries[index]);
+                        }
+                    }
                 }
             }
         }
@@ -462,6 +517,9 @@ impl Manager {
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 params![json],
             ));
+            if settings.schedule.is_none() {
+                inner.window_open = true;
+            }
             inner.settings = settings;
         }
         self.shared.schedule();
@@ -575,7 +633,7 @@ impl Shared {
     /// Starts queued downloads, oldest first, while slots are free.
     fn schedule(self: &Arc<Self>) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.stopped {
+        if inner.stopped || !inner.window_open {
             return;
         }
         loop {

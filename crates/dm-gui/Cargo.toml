@@ -10,6 +10,7 @@ name = "superidm"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dm-core = { path = "../dm-core" }
 iced = { version = "0.14.0", features = ["svg", "tokio"] }
 open = "5.4.5"

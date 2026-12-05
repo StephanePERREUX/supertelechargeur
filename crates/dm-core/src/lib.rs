@@ -12,7 +12,7 @@ mod manager;
 pub use engine::{DownloadOptions, Error, Progress, Result, default_client, download};
 pub use limiter::RateLimiter;
 pub use manager::{
-    APP_NAME, DownloadInfo, Manager, NewDownload, Settings, Status, data_dir, database_path,
-    default_download_dir, enqueue,
+    APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status, data_dir,
+    database_path, default_download_dir, enqueue,
 };
 pub use tokio_util::sync::CancellationToken;
