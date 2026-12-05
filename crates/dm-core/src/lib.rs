@@ -9,6 +9,7 @@ mod engine;
 mod ffmpeg;
 mod filename;
 mod ftp;
+mod grab;
 mod hls;
 mod kind;
 mod limiter;
@@ -22,10 +23,12 @@ pub use engine::{
 pub use ffmpeg::{
     can_install as can_install_ffmpeg, find as find_ffmpeg, install as install_ffmpeg,
 };
+pub use grab::{GrabOptions, GrabProgress, GrabbedFile, grab};
 pub use kind::FileKind;
 pub use limiter::RateLimiter;
 pub use manager::{
     APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status, data_dir,
     database_path, default_download_dir, enqueue,
 };
+pub use reqwest::Client;
 pub use tokio_util::sync::CancellationToken;

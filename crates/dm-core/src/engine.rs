@@ -43,6 +43,8 @@ pub enum Error {
     Checksum { expected: String, actual: String },
     #[error("ffmpeg is needed for this video, and it is not installed")]
     FfmpegMissing,
+    #[error("this site cannot be explored: {0}")]
+    Grab(String),
     #[error("FTP error: {0}")]
     Ftp(String),
     #[error("this stream cannot be downloaded: {0}")]

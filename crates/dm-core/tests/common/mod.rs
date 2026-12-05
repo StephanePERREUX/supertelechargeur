@@ -144,6 +144,8 @@ async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent:
     };
     let content_type = if data.starts_with(b"#EXTM3U") {
         "application/vnd.apple.mpegurl"
+    } else if data.starts_with(b"<!DOCTYPE html>") {
+        "text/html; charset=utf-8"
     } else {
         "application/octet-stream"
     };

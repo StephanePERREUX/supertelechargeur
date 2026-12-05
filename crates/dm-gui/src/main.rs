@@ -5,9 +5,13 @@ mod i18n;
 mod icons;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use dm_core::{APP_NAME, DownloadInfo, FileKind, Manager, NewDownload, Schedule, Settings, Status};
+use dm_core::{
+    APP_NAME, CancellationToken, DownloadInfo, FileKind, GrabOptions, GrabProgress, GrabbedFile,
+    Manager, NewDownload, Schedule, Settings, Status,
+};
 use iced::widget::{
     button, center, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
     scrollable, space, stack, svg, text, text_input,
@@ -35,6 +39,20 @@ const URL_WIDTH: f32 = 220.0;
 const TOOL_LABELS: &str = "tool.labels";
 /// Dropped files larger than this are not searched for links.
 const MAX_DROPPED_FILE: u64 = 1024 * 1024;
+
+const GRAB_DEPTHS: [u32; 6] = [0, 1, 2, 3, 4, 5];
+
+/// The site grabber's dialog: what was asked, and how far it has got.
+#[derive(Default)]
+struct Grabber {
+    url: String,
+    depth: u32,
+    filter: String,
+    /// Set while the site is being explored.
+    running: Option<(Arc<GrabProgress>, CancellationToken)>,
+    /// The files found, each with whether it is ticked.
+    found: Option<Vec<(GrabbedFile, bool)>>,
+}
 
 /// A column of the table, after the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +377,7 @@ enum Dialog {
     /// A video needs ffmpeg: offer to install it.
     Ffmpeg,
     Customize,
+    Grab,
 }
 
 /// What a menu entry or a toolbar button does.
@@ -377,6 +396,7 @@ enum Action {
     ToggleCategories,
     Sort(Sort),
     Customize,
+    Grab,
     About,
 }
 
@@ -412,6 +432,14 @@ enum Message {
     /// Show or hide a column or a toolbar element.
     Show(&'static str, bool),
     FileDropped(PathBuf),
+    GrabUrlChanged(String),
+    GrabDepth(u32),
+    GrabFilterChanged(String),
+    GrabStart,
+    GrabFinished(Result<Vec<GrabbedFile>, String>),
+    GrabTick(usize, bool),
+    GrabTickAll(bool),
+    GrabDownload,
     InstallFfmpeg,
     FfmpegInstalled(bool),
 }
@@ -505,6 +533,7 @@ struct App {
     /// The offer to install ffmpeg is made once per session.
     ffmpeg_offered: bool,
     installing: bool,
+    grabber: Grabber,
     /// Local time of day at the last refresh, in minutes.
     minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
@@ -536,6 +565,10 @@ impl App {
             password: String::new(),
             ffmpeg_offered: false,
             installing: false,
+            grabber: Grabber {
+                depth: 1,
+                ..Grabber::default()
+            },
             minute: local_minute(),
             limit,
             error: None,
@@ -643,6 +676,78 @@ impl App {
             Message::CloseDialog => {
                 self.dialog = None;
                 self.error = None;
+                if let Some((_, cancel)) = self.grabber.running.take() {
+                    cancel.cancel();
+                }
+            }
+            Message::GrabUrlChanged(url) => self.grabber.url = url,
+            Message::GrabDepth(depth) => self.grabber.depth = depth,
+            Message::GrabFilterChanged(filter) => self.grabber.filter = filter,
+            Message::GrabStart => {
+                let url = self.grabber.url.trim().to_owned();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    self.error = Some(t.bad_link.into());
+                } else if let Ok(client) = dm_core::client_with_proxy(&self.settings.proxy) {
+                    self.error = None;
+                    self.grabber.found = None;
+                    let mut options = GrabOptions::new(url);
+                    options.depth = self.grabber.depth;
+                    options.extensions = GrabOptions::parse_extensions(&self.grabber.filter);
+                    let (progress, cancel) =
+                        (Arc::new(GrabProgress::default()), CancellationToken::new());
+                    self.grabber.running = Some((progress.clone(), cancel.clone()));
+                    return Task::perform(
+                        async move {
+                            dm_core::grab(&client, &options, &progress, &cancel)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                        Message::GrabFinished,
+                    );
+                }
+            }
+            Message::GrabFinished(outcome) => {
+                // A result for a dialog closed in the meantime is of no use.
+                if self.grabber.running.take().is_some() {
+                    match outcome {
+                        Ok(files) => {
+                            self.grabber.found =
+                                Some(files.into_iter().map(|file| (file, true)).collect());
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+            Message::GrabTick(index, ticked) => {
+                if let Some(entry) = self.grabber.found.as_mut().and_then(|f| f.get_mut(index)) {
+                    entry.1 = ticked;
+                }
+            }
+            Message::GrabTickAll(ticked) => {
+                for entry in self.grabber.found.iter_mut().flatten() {
+                    entry.1 = ticked;
+                }
+            }
+            Message::GrabDownload => {
+                for (file, _) in self
+                    .grabber
+                    .found
+                    .take()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f.1)
+                {
+                    let request = NewDownload {
+                        url: file.url,
+                        dir: self.settings.download_dir.clone(),
+                        ..NewDownload::default()
+                    };
+                    match self.manager.add(request) {
+                        Ok(id) => self.selected = Some(id),
+                        Err(error) => self.error = Some(format!("{}: {error}", t.cannot_add)),
+                    }
+                }
+                self.dialog = None;
             }
             Message::MaxConcurrent(count) => {
                 self.settings.max_concurrent = count;
@@ -786,6 +891,10 @@ impl App {
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
             Action::Customize => self.dialog = Some(Dialog::Customize),
+            Action::Grab => {
+                self.error = None;
+                self.dialog = Some(Dialog::Grab);
+            }
             Action::Exit => return Some(iced::exit()),
             Action::Resume => self.manager.resume(self.selected?),
             Action::Stop => self.manager.pause(self.selected?),
@@ -913,6 +1022,7 @@ impl App {
                 Dialog::About => about_dialog(t),
                 Dialog::Ffmpeg => self.ffmpeg_dialog(t),
                 Dialog::Customize => self.customize_dialog(t),
+                Dialog::Grab => self.grab_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -945,6 +1055,7 @@ impl App {
         match menu {
             Menu::Tasks => vec![
                 entry(t.new_download, Action::AddUrl),
+                entry(t.grab, Action::Grab),
                 None,
                 entry(t.exit, Action::Exit),
             ],
@@ -1048,6 +1159,93 @@ impl App {
             .width(Fill)
             .style(bar_style)
             .into()
+    }
+
+    fn grab_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let grabber = &self.grabber;
+        let idle = grabber.running.is_none();
+        let mut content = column![
+            text(t.grab.trim_end_matches('…')).size(16),
+            text(t.grab_start).size(13),
+            text_input("https://", &grabber.url)
+                .on_input(Message::GrabUrlChanged)
+                .on_submit(Message::GrabStart)
+                .padding(8),
+            row![
+                text(t.grab_depth).size(13),
+                pick_list(GRAB_DEPTHS, Some(grabber.depth), Message::GrabDepth).text_size(13),
+                space::horizontal(),
+                text(t.grab_types).size(13),
+                text_input(t.grab_types_hint, &grabber.filter)
+                    .on_input(Message::GrabFilterChanged)
+                    .size(13)
+                    .width(130),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(10);
+
+        if let Some((progress, _)) = &grabber.running {
+            let status = format!(
+                "{} {}, {} {}…",
+                progress.pages(),
+                t.grab_pages,
+                progress.files(),
+                t.grab_files
+            );
+            content = content.push(text(status).size(13));
+        }
+        let mut chosen = 0;
+        if let Some(found) = &grabber.found {
+            chosen = found.iter().filter(|(_, ticked)| *ticked).count();
+            if found.is_empty() {
+                content = content.push(text(t.grab_none).size(13));
+            } else {
+                let files = found.iter().enumerate().map(|(index, (file, ticked))| {
+                    checkbox(*ticked)
+                        .label(file.name.as_str())
+                        .text_size(13)
+                        .on_toggle(move |ticked| Message::GrabTick(index, ticked))
+                        .into()
+                });
+                content = content
+                    .push(
+                        checkbox(chosen == found.len())
+                            .label(format!("{} ({})", t.grab_all, found.len()))
+                            .text_size(13)
+                            .on_toggle(Message::GrabTickAll),
+                    )
+                    .push(scrollable(column(files).spacing(4).width(Fill)).height(190));
+            }
+        }
+        if let Some(error) = &self.error {
+            content = content.push(text(error).size(13).style(text::danger));
+        }
+        let mut buttons = row![
+            space::horizontal(),
+            button(text(t.cancel).size(13))
+                .on_press(Message::CloseDialog)
+                .style(button::secondary)
+                .padding([6, 16]),
+            button(text(t.grab_explore).size(13))
+                .on_press_maybe(idle.then_some(Message::GrabStart))
+                .style(if chosen > 0 {
+                    button::secondary
+                } else {
+                    button::primary
+                })
+                .padding([6, 16]),
+        ]
+        .spacing(8);
+        if chosen > 0 {
+            buttons = buttons.push(
+                button(text(format!("{} ({chosen})", t.grab_download)).size(13))
+                    .on_press(Message::GrabDownload)
+                    .padding([6, 16]),
+            );
+        }
+        content.push(buttons).into()
     }
 
     fn customize_dialog(&self, t: &'static Text) -> Element<'_, Message> {

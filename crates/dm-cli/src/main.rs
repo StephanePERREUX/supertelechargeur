@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use dm_core::{CancellationToken, DownloadOptions, Error, Progress, RateLimiter};
+use dm_core::{
+    CancellationToken, DownloadOptions, Error, GrabOptions, GrabProgress, Progress, RateLimiter,
+};
 use indicatif::{ProgressBar, ProgressStyle};
 
 /// Fast, resumable downloads over parallel connections.
@@ -31,6 +33,15 @@ struct Args {
     /// Speed limit in KB/s
     #[arg(long)]
     limit: Option<u64>,
+    /// Treat the URL as a page: download the files its site links to
+    #[arg(long)]
+    grab: bool,
+    /// With --grab: how many links away from the page to go
+    #[arg(long, default_value_t = 1)]
+    depth: u32,
+    /// With --grab: only these file types, e.g. --ext pdf,zip
+    #[arg(long, default_value = "")]
+    ext: String,
 }
 
 fn parse_header(text: &str) -> Result<(String, String), String> {
@@ -49,7 +60,6 @@ async fn main() -> anyhow::Result<()> {
     opts.limiter = args.limit.map(|kb| Arc::new(RateLimiter::new(kb * 1024)));
 
     let client = dm_core::default_client().context("cannot create the HTTP client")?;
-    let progress = Arc::new(Progress::default());
     let cancel = CancellationToken::new();
 
     tokio::spawn({
@@ -61,6 +71,33 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    if !args.grab {
+        return finish(fetch(&client, &opts, &cancel).await);
+    }
+    let mut site = GrabOptions::new(opts.url.clone());
+    site.depth = args.depth;
+    site.extensions = GrabOptions::parse_extensions(&args.ext);
+    let files = match dm_core::grab(&client, &site, &GrabProgress::default(), &cancel).await {
+        Ok(files) => files,
+        Err(error) => return finish(Err(error)),
+    };
+    println!("{} file(s) found", files.len());
+    // The name asked for can only be given to one file.
+    opts.file_name = None;
+    for file in files {
+        opts.url = file.url;
+        finish(fetch(&client, &opts, &cancel).await)?;
+    }
+    Ok(())
+}
+
+/// Downloads one file, showing its progress.
+async fn fetch(
+    client: &dm_core::Client,
+    opts: &DownloadOptions,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, Error> {
+    let progress = Arc::new(Progress::default());
     let bar = ProgressBar::no_length().with_style(
         ProgressStyle::with_template(
             "{bar:40.cyan/blue} {bytes}/{total_bytes}  {bytes_per_sec}  ETA {eta}",
@@ -81,10 +118,14 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let result = dm_core::download(&client, &opts, progress, cancel).await;
+    let result = dm_core::download(client, opts, progress, cancel.clone()).await;
     ticker.abort();
     bar.finish_and_clear();
 
+    result
+}
+
+fn finish(result: Result<PathBuf, Error>) -> anyhow::Result<()> {
     match result {
         Ok(path) => {
             println!("Saved {}", path.display());
