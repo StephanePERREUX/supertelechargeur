@@ -515,6 +515,7 @@ enum Message {
     OpenExtensionFolder,
     IncomingToggled(bool),
     SeedToggled(bool),
+    TorrentPortChanged(String),
     UpdatesToggled(bool),
     /// The answer, and whether somebody asked (rather than the app on starting).
     UpdateChecked(Result<Option<dm_core::Update>, String>, bool),
@@ -678,6 +679,7 @@ struct App {
     /// BitTorrent upload limit as typed, in KB/s.
     upload_limit: String,
     seed_ratio: String,
+    torrent_port: String,
     /// Whether connecting the browsers worked, once tried.
     browsers: Option<Result<(), String>>,
     update: UpdateState,
@@ -693,6 +695,10 @@ impl App {
         let settings = manager.settings();
         let settings_upload = settings.upload_limit;
         let seed_ratio = settings.seed_ratio.to_string();
+        let torrent_port = match settings.torrent_port {
+            0 => String::new(),
+            port => port.to_string(),
+        };
         let limit = match settings.speed_limit {
             0 => String::new(),
             bytes => (bytes / 1024).max(1).to_string(),
@@ -726,6 +732,7 @@ impl App {
             contents: None,
             listing: None,
             seed_ratio,
+            torrent_port,
             upload_limit: match settings_upload {
                 0 => String::new(),
                 bytes => (bytes / 1024).max(1).to_string(),
@@ -1197,6 +1204,15 @@ impl App {
                     // The installer replaces this program, which must not be running.
                     Ok(()) => return iced::exit(),
                     Err(error) => self.update = UpdateState::Failed(error),
+                }
+            }
+            Message::TorrentPortChanged(typed) => {
+                let digits: String = typed.chars().filter(char::is_ascii_digit).take(5).collect();
+                // Above 65535 is no port: the last digit is not taken.
+                if digits.is_empty() || digits.parse::<u16>().is_ok() {
+                    self.settings.torrent_port = digits.parse().unwrap_or(0);
+                    self.torrent_port = digits;
+                    self.manager.set_settings(self.settings.clone());
                 }
             }
             Message::SeedToggled(seed) => {
@@ -2277,10 +2293,20 @@ impl App {
                 .label(t.sort_by_type)
                 .text_size(13)
                 .on_toggle(Message::SortToggled),
-            checkbox(self.settings.torrent_incoming)
-                .label(t.torrent_incoming)
-                .text_size(13)
-                .on_toggle(Message::IncomingToggled),
+            row![
+                checkbox(self.settings.torrent_incoming)
+                    .label(t.torrent_incoming)
+                    .text_size(13)
+                    .on_toggle(Message::IncomingToggled),
+                space::horizontal(),
+                text(t.torrent_port).size(13),
+                text_input(t.automatic, &self.torrent_port)
+                    .on_input(Message::TorrentPortChanged)
+                    .size(13)
+                    .width(60),
+            ]
+            .spacing(8)
+            .align_y(Center),
             row![
                 checkbox(self.settings.seed)
                     .label(t.seed_after)

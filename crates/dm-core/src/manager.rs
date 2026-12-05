@@ -91,6 +91,10 @@ pub struct Settings {
     /// BitTorrent: accept connections from other peers, which opens a port.
     #[serde(default)]
     pub torrent_incoming: bool,
+    /// BitTorrent: the port to accept them on; 0 for any free one. When
+    /// several torrents run, the others take a free one.
+    #[serde(default)]
+    pub torrent_port: u16,
     /// BitTorrent: keep sharing a torrent once it is downloaded.
     #[serde(default)]
     pub seed: bool,
@@ -157,6 +161,7 @@ impl Settings {
             queues: Vec::new(),
             upload_limit: 0,
             torrent_incoming: false,
+            torrent_port: 0,
             seed: false,
             seed_ratio: default_seed_ratio(),
             check_updates: true,
@@ -902,6 +907,7 @@ impl Shared {
             let connections = inner.settings.connections;
             let upload_limit = inner.settings.upload_limit;
             let incoming = inner.settings.torrent_incoming;
+            let port = inner.settings.torrent_port;
             let seed = inner.settings.seed.then(|| engine::Seed {
                 ratio_percent: inner.settings.seed_ratio,
                 stop: CancellationToken::new(),
@@ -922,8 +928,8 @@ impl Shared {
             opts.limiter = Some(self.limiter.clone());
             opts.only_files = entry.request.only_files.clone();
             opts.upload_limit = upload_limit;
-            // Any free port, on every address of the machine.
-            opts.torrent_listen = incoming.then(|| (std::net::Ipv6Addr::UNSPECIFIED, 0).into());
+            // On every address of the machine.
+            opts.torrent_listen = incoming.then(|| (std::net::Ipv6Addr::UNSPECIFIED, port).into());
             opts.seed = seed.clone();
 
             let id = entry.id;

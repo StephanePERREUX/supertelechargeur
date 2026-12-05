@@ -89,6 +89,24 @@ fn failed(error: impl std::fmt::Display) -> Error {
 /// queue does that).
 async fn session(opts: &DownloadOptions) -> Result<Arc<Session>> {
     fs::create_dir_all(&opts.dir).await?;
+    match (
+        session_on(opts, opts.torrent_listen).await,
+        opts.torrent_listen,
+    ) {
+        // The port asked for is taken, most likely by another torrent of
+        // ours: any other one will do.
+        (Err(_), Some(mut address)) if address.port() != 0 => {
+            address.set_port(0);
+            session_on(opts, Some(address)).await
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+async fn session_on(
+    opts: &DownloadOptions,
+    listen: Option<std::net::SocketAddr>,
+) -> Result<Arc<Session>> {
     let limit = |bytes: u64| NonZeroU32::new(bytes.min(u32::MAX as u64) as u32);
     let session_options = SessionOptions {
         dht: opts.torrent_discovery.then(|| DhtSessionConfig {
@@ -99,7 +117,7 @@ async fn session(opts: &DownloadOptions) -> Result<Arc<Session>> {
         disable_local_service_discovery: !opts.torrent_discovery,
         persistence: None,
         fastresume: false,
-        listen: opts.torrent_listen.map(|address| ListenerOptions {
+        listen: listen.map(|address| ListenerOptions {
             listen_addr: address,
             enable_upnp_port_forwarding: address.ip().is_unspecified(),
             ..ListenerOptions::default()
