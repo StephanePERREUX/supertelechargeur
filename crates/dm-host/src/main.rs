@@ -255,6 +255,12 @@ mod tests {
         );
         assert_eq!(replies[2]["ok"], false);
         assert_eq!(replies[3]["ok"], false);
+        // The same link again, while it is still waiting: not queued twice.
+        let again = NewDownload {
+            url: "https://example.org/a.zip".into(),
+            ..NewDownload::default()
+        };
+        assert_eq!(dm_core::enqueue(&db, again).unwrap(), 1);
         // Exactly one download reached the queue: the next id is 2.
         let next = dm_core::enqueue(
             &db,

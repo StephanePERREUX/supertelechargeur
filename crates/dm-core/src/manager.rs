@@ -358,7 +358,8 @@ pub fn default_download_dir() -> PathBuf {
 /// Queues a download from another process (the browser bridge). A running
 /// [`Manager`] picks it up on its next [`Manager::poll_external`]; otherwise
 /// it starts the next time the queue is opened. An empty `request.dir` means
-/// "wherever the user saves downloads".
+/// "wherever the user saves downloads". An address that is already waiting
+/// or being downloaded is not queued again: the id is that download's.
 pub fn enqueue(db_path: &Path, mut request: NewDownload) -> Result<i64> {
     let db = open_db(db_path)?;
     let settings = match saved_settings(&db)? {
@@ -366,7 +367,19 @@ pub fn enqueue(db_path: &Path, mut request: NewDownload) -> Result<i64> {
         None => Settings::with_dir(default_download_dir()),
     };
     place(&mut request, &settings);
-    Ok(insert_request(&db, &request)?)
+    // A link clicked twice must not be fetched twice at the same time.
+    let pending: Option<i64> = db
+        .query_row(
+            "SELECT id FROM downloads
+             WHERE url = ?1 AND status IN ('queued', 'running') ORDER BY id LIMIT 1",
+            [&request.url],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match pending {
+        Some(id) => Ok(id),
+        None => Ok(insert_request(&db, &request)?),
+    }
 }
 
 /// Decides the folder of a new download: the usual one unless another was

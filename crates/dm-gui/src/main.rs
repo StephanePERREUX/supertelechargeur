@@ -515,6 +515,9 @@ enum Message {
     OpenExtensionFolder,
     IncomingToggled(bool),
     SeedToggled(bool),
+    /// Select the download that already has the address being added.
+    ShowDuplicate,
+    OpenDuplicate,
     TorrentPortChanged(String),
     UpdatesToggled(bool),
     /// The answer, and whether somebody asked (rather than the app on starting).
@@ -679,6 +682,9 @@ struct App {
     /// BitTorrent upload limit as typed, in KB/s.
     upload_limit: String,
     seed_ratio: String,
+    /// The download found to have the address being added; adding again
+    /// goes ahead.
+    duplicate: Option<i64>,
     torrent_port: String,
     /// Whether connecting the browsers worked, once tried.
     browsers: Option<Result<(), String>>,
@@ -732,6 +738,7 @@ impl App {
             contents: None,
             listing: None,
             seed_ratio,
+            duplicate: None,
             torrent_port,
             upload_limit: match settings_upload {
                 0 => String::new(),
@@ -885,6 +892,7 @@ impl App {
             Message::UrlChanged(url) => {
                 // The files listed belong to the address that was there.
                 self.contents = None;
+                self.duplicate = None;
                 self.url = url;
             }
             Message::FilterQueue(queue) => self.queue_filter = queue,
@@ -1001,6 +1009,7 @@ impl App {
             Message::CloseDialog => {
                 self.dialog = None;
                 self.error = None;
+                self.duplicate = None;
                 if let Some((_, cancel)) = self.grabber.running.take() {
                     cancel.cancel();
                 }
@@ -1215,6 +1224,25 @@ impl App {
                     self.manager.set_settings(self.settings.clone());
                 }
             }
+            Message::ShowDuplicate => {
+                self.selected = self.duplicate.take();
+                self.category = Category::All;
+                self.queue_filter = None;
+                self.dialog = None;
+            }
+            Message::OpenDuplicate => {
+                let existing = self
+                    .items
+                    .iter()
+                    .find(|item| Some(item.id) == self.duplicate);
+                if let Some(path) = existing.and_then(|item| item.path.as_ref()) {
+                    self.error = open::that(path).err().map(|e| e.to_string());
+                }
+                if self.error.is_none() {
+                    self.duplicate = None;
+                    self.dialog = None;
+                }
+            }
             Message::SeedToggled(seed) => {
                 self.settings.seed = seed;
                 self.manager.set_settings(self.settings.clone());
@@ -1284,6 +1312,7 @@ impl App {
         match action {
             Action::AddUrl => {
                 self.error = None;
+                self.duplicate = None;
                 self.dialog = Some(Dialog::Add);
                 return Some(iced::clipboard::read().map(Message::ClipboardRead));
             }
@@ -1358,6 +1387,14 @@ impl App {
             self.error = Some(t.bad_sha256.into());
             return;
         }
+        // Once told, asking again means: download it again.
+        if self.duplicate.is_none()
+            && let Some(existing) = self.items.iter().find(|item| same_address(&item.url, url))
+        {
+            self.duplicate = Some(existing.id);
+            self.error = None;
+            return;
+        }
         let mut headers = Vec::new();
         if !self.user.is_empty() {
             let credentials = format!("{}:{}", self.user, self.password);
@@ -1385,6 +1422,7 @@ impl App {
                 self.user.clear();
                 self.password.clear();
                 self.error = None;
+                self.duplicate = None;
                 self.dialog = None;
                 self.selected = Some(id);
             }
@@ -1917,6 +1955,39 @@ impl App {
             content = content.push(scrollable(column(files).spacing(4).width(Fill)).height(110));
         }
 
+        let existing = self
+            .items
+            .iter()
+            .find(|item| Some(item.id) == self.duplicate);
+        let duplicate = existing.is_some();
+        if let Some(item) = existing {
+            let mut choices = row![
+                button(text(t.show_it).size(13))
+                    .on_press(Message::ShowDuplicate)
+                    .style(button::secondary)
+                    .padding([4, 10]),
+            ]
+            .spacing(8);
+            let finished = item.status == Status::Completed;
+            if finished && item.path.as_ref().is_some_and(|path| path.exists()) {
+                choices = choices.push(
+                    button(text(t.open_file).size(13))
+                        .on_press(Message::OpenDuplicate)
+                        .style(button::secondary)
+                        .padding([4, 10]),
+                );
+            }
+            let notice = format!(
+                "{}: {} ({})",
+                t.already_listed,
+                item.name,
+                status_cell(item, t)
+            );
+            content = content
+                .push(text(notice).size(13).style(text::warning))
+                .push(choices);
+        }
+
         let folder = self.add_dir.as_ref().unwrap_or(&self.settings.download_dir);
         content = content.push(text(t.save_to).size(13)).push(
             row![
@@ -1958,7 +2029,7 @@ impl App {
                         .on_press(Message::CloseDialog)
                         .style(button::secondary)
                         .padding([6, 16]),
-                    button(text(t.ok).size(13))
+                    button(text(if duplicate { t.download_again } else { t.ok }).size(13))
                         .on_press(Message::SubmitAdd)
                         .padding([6, 22]),
                 ]
@@ -2400,6 +2471,19 @@ fn table_row<'a>(name: String, cells: Vec<(String, f32)>) -> Element<'a, Message
     row![name].extend(cells).spacing(8).into()
 }
 
+/// Whether two addresses name the same thing: what follows a `#` only
+/// matters to a browser.
+fn same_address(known: &str, typed: &str) -> bool {
+    let plain = |url: &str| {
+        let url = url.trim();
+        match url.starts_with("magnet:") {
+            true => url.to_owned(),
+            false => url.split('#').next().unwrap_or_default().to_owned(),
+        }
+    };
+    plain(known) == plain(typed)
+}
+
 fn status_cell(item: &DownloadInfo, t: &Text) -> String {
     match (item.status, item.total) {
         (Status::Completed, _) if item.seeding => t.sharing.to_owned(),
@@ -2747,6 +2831,33 @@ mod tests {
         // Nothing is selected any more: the buttons do nothing.
         ui.click("Delete");
         assert_eq!(ui.list().len(), 1);
+    }
+
+    #[test]
+    fn an_address_already_in_the_list_is_pointed_out_before_adding_it_again() {
+        let mut ui = Session::new();
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/file.zip");
+        ui.click("OK");
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/file.zip#top");
+        ui.click("OK");
+        assert!(ui.shows("Already in the list: file.zip (Waiting)"));
+        assert_eq!(ui.list().len(), 1, "added without asking");
+
+        // Showing it closes the window with that download selected.
+        ui.click("Show it");
+        assert!(!ui.shows("Address"));
+        assert_eq!(ui.app.selected, Some(ui.list()[0].id));
+
+        // Insisting downloads it a second time.
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/file.zip");
+        ui.click("OK");
+        ui.click("Download again");
+        assert_eq!(ui.list().len(), 2);
+        assert!(same_address("magnet:?xt=a#b", " magnet:?xt=a#b"));
+        assert!(!same_address("magnet:?xt=a#b", "magnet:?xt=a#c"));
     }
 
     #[test]
