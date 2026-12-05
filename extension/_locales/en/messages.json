@@ -1,9 +1,9 @@
 {
   "description": {
-    "message": "Send downloads to the SuperIDM download manager."
+    "message": "Send downloads to the SuperTéléchargeur download manager."
   },
   "menuDownload": {
-    "message": "Download with SuperIDM"
+    "message": "Download with SuperTéléchargeur"
   },
   "capture": {
     "message": "Take over the browser's downloads"
@@ -24,13 +24,13 @@
     "message": "The app answered with an error."
   },
   "unreachable": {
-    "message": "The app is not reachable. Run “superidm-host install”, then restart the browser."
+    "message": "The app is not reachable. Run “supertelechargeur-host install”, then restart the browser."
   },
   "lastFailed": {
     "message": "Last attempt failed: $1"
   },
   "noAnswer": {
-    "message": "no answer from SuperIDM"
+    "message": "no answer from SuperTéléchargeur"
   },
   "mediaTitle": {
     "message": "Videos on this page"
@@ -60,7 +60,7 @@
     "message": "Download selection ($1)"
   },
   "linksSent": {
-    "message": "$1 sent to SuperIDM"
+    "message": "$1 sent to SuperTéléchargeur"
   },
   "linksBlocked": {
     "message": "This page cannot be read."

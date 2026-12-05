@@ -7,20 +7,20 @@ use std::process::Command;
 
 use serde_json::json;
 
-pub const HOST_NAME: &str = "com.superidm.host";
+pub const HOST_NAME: &str = "com.supertelechargeur.host";
 /// Id of the unpacked extension, fixed by the `key` in its manifest. A build
 /// published on a store gets another id: pass it with `--chrome-id`.
 pub const CHROME_DEV_ID: &str = "ihalnhhlbcmiepnloapnffbiefafiipa";
 /// `browser_specific_settings.gecko.id` in the extension manifest.
-pub const FIREFOX_ID: &str = "superidm@superidm.local";
+pub const FIREFOX_ID: &str = "supertelechargeur@supertelechargeur.local";
 
 pub const USAGE: &str = "\
-superidm-host: bridge between the SuperIDM browser extension and the app
+supertelechargeur-host: bridge between the SuperTéléchargeur browser extension and the app
 
-  superidm-host install [--chrome-id ID]... [--dry-run]
+  supertelechargeur-host install [--chrome-id ID]... [--dry-run]
       Register with Chrome, Edge, Chromium, Brave and Firefox for this user.
       --chrome-id allows one more Chromium extension id (repeatable).
-  superidm-host uninstall [--dry-run]
+  supertelechargeur-host uninstall [--dry-run]
       Remove that registration.
 
 Run install again after moving this program: browsers record its path.";
@@ -116,7 +116,7 @@ pub fn run(args: &[String], action: Action) -> Result<(), String> {
 fn manifest(host: &Path, firefox: bool, chrome_ids: &[String]) -> String {
     let mut manifest = json!({
         "name": HOST_NAME,
-        "description": "Sends downloads from the browser to SuperIDM",
+        "description": "Sends downloads from the browser to SuperTéléchargeur",
         "path": host,
         "type": "stdio",
     });
@@ -244,14 +244,17 @@ mod tests {
 
     #[test]
     fn manifests_name_the_right_extensions() {
-        let host = Path::new("/opt/superidm/superidm-host");
+        let host = Path::new("/opt/supertelechargeur/supertelechargeur-host");
         let ids = [CHROME_DEV_ID.to_owned(), "a".repeat(32)];
 
         let chromium: serde_json::Value =
             serde_json::from_str(&manifest(host, false, &ids)).unwrap();
         assert_eq!(chromium["name"], HOST_NAME);
         assert_eq!(chromium["type"], "stdio");
-        assert_eq!(chromium["path"], "/opt/superidm/superidm-host");
+        assert_eq!(
+            chromium["path"],
+            "/opt/supertelechargeur/supertelechargeur-host"
+        );
         assert_eq!(
             chromium["allowed_origins"],
             json!([
@@ -283,13 +286,14 @@ mod tests {
             [
                 (
                     "Chromium",
-                    home.path()
-                        .join(".config/chromium/NativeMessagingHosts/com.superidm.host.json")
+                    home.path().join(
+                        ".config/chromium/NativeMessagingHosts/com.supertelechargeur.host.json"
+                    )
                 ),
                 (
                     "Firefox",
                     home.path()
-                        .join(".mozilla/native-messaging-hosts/com.superidm.host.json")
+                        .join(".mozilla/native-messaging-hosts/com.supertelechargeur.host.json")
                 ),
             ]
         );
@@ -303,7 +307,7 @@ mod tests {
         assert_eq!(
             targets[0].manifest,
             mac.path().join(
-                "Library/Application Support/Google/Chrome/NativeMessagingHosts/com.superidm.host.json"
+                "Library/Application Support/Google/Chrome/NativeMessagingHosts/com.supertelechargeur.host.json"
             )
         );
     }
@@ -314,7 +318,7 @@ mod tests {
         assert_eq!(targets.len(), 5);
         assert_eq!(
             targets[0].registry_key.as_deref(),
-            Some(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.superidm.host")
+            Some(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.supertelechargeur.host")
         );
         assert!(targets[4].firefox);
         assert_ne!(targets[0].manifest, targets[4].manifest);

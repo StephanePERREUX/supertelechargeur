@@ -66,7 +66,7 @@ pub(crate) fn run(template: &str, file: &Path) -> std::io::Result<()> {
     let mut command = Command::new(program);
     command
         .args(arguments)
-        .env("SUPERIDM_FILE", file)
+        .env("SUPERTELECHARGEUR_FILE", file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

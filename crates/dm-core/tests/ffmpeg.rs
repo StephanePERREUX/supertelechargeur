@@ -15,7 +15,7 @@ use dm_core::{CancellationToken, DownloadOptions, Error, default_client, downloa
 async fn videos_needing_ffmpeg_say_so_before_downloading_anything() {
     // SAFETY: the only test of this program, so nothing else reads the
     // environment while it changes.
-    unsafe { std::env::set_var("SUPERIDM_FFMPEG", "no-such-ffmpeg-anywhere") };
+    unsafe { std::env::set_var("SUPERTELECHARGEUR_FFMPEG", "no-such-ffmpeg-anywhere") };
     assert!(dm_core::find_ffmpeg().is_none());
 
     let mut routes = HashMap::new();

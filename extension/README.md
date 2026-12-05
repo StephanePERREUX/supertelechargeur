@@ -1,7 +1,7 @@
-# SuperIDM browser extension
+# SuperTéléchargeur browser extension
 
 Sends downloads from Chrome, Edge, Brave, Chromium or Firefox (121+) to the
-SuperIDM app: automatically, or with **Download with SuperIDM** in the
+SuperTéléchargeur app: automatically, or with **Download with SuperTéléchargeur** in the
 right-click menu of a link.
 
 ## Setup
@@ -15,11 +15,11 @@ right-click menu of a link.
 2. Tell the browsers where the bridge is (per user, no admin rights):
 
    ```
-   target/release/superidm-host install
+   target/release/supertelechargeur-host install
    ```
 
    `--dry-run` shows what it would write. Run it again if you move the
-   programs; `superidm-host uninstall` undoes it.
+   programs; `supertelechargeur-host uninstall` undoes it.
 
 3. Load the extension from this folder:
    - **Chrome / Edge / Brave**: `chrome://extensions` → enable *Developer
@@ -30,12 +30,12 @@ right-click menu of a link.
      permissions.
 
 4. Restart the browser, then open the extension's popup: it should say
-   *Connected to SuperIDM*.
+   *Connected to SuperTéléchargeur*.
 
 ## How it works
 
 The extension passes the link, the page it came from and the site's cookies to
-`superidm-host`, which the browser starts on demand. The bridge adds the
+`supertelechargeur-host`, which the browser starts on demand. The bridge adds the
 download to the app's queue and starts the app if it is not running. The
 browser's own download is only cancelled once the app has accepted it.
 

@@ -239,18 +239,20 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// The product name: data folder, window title, browser integration.
-pub const APP_NAME: &str = "SuperIDM";
+/// The product name, as shown to people.
+pub const APP_NAME: &str = "SuperTéléchargeur";
+/// The name of the data folder: plain letters travel better in paths.
+const DATA_FOLDER: &str = "SuperTelechargeur";
 
-/// Where the queue and its settings live. `SUPERIDM_DATA_DIR` relocates it,
+/// Where the queue and its settings live. `SUPERTELECHARGEUR_DATA_DIR` relocates it,
 /// for portable installs and tests.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("SUPERIDM_DATA_DIR")
+    std::env::var_os("SUPERTELECHARGEUR_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             dirs::data_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join(APP_NAME)
+                .join(DATA_FOLDER)
         })
 }
 

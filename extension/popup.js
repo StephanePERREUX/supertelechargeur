@@ -1,5 +1,5 @@
 const api = globalThis.browser ?? globalThis.chrome;
-const HOST = "com.superidm.host";
+const HOST = "com.supertelechargeur.host";
 const DEFAULTS = { capture: true, minSizeMb: 1, lastError: "" };
 
 const capture = document.getElementById("capture");

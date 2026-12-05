@@ -16,13 +16,13 @@ use crate::engine::{Error, Result};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Finds a working ffmpeg: the one named by `SUPERIDM_FFMPEG` if that is set
+/// Finds a working ffmpeg: the one named by `SUPERTELECHARGEUR_FFMPEG` if that is set
 /// (and no other), else one next to this program, on the PATH, or where
 /// winget puts it (a running app does not see PATH changes made after it
 /// started). This runs the program, so it takes a moment.
 pub fn find() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(chosen) = std::env::var_os("SUPERIDM_FFMPEG") {
+    if let Some(chosen) = std::env::var_os("SUPERTELECHARGEUR_FFMPEG") {
         candidates.push(PathBuf::from(chosen));
     } else {
         let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);

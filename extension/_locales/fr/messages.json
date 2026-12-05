@@ -1,9 +1,9 @@
 {
   "description": {
-    "message": "Envoie les téléchargements au gestionnaire SuperIDM."
+    "message": "Envoie les téléchargements au gestionnaire SuperTéléchargeur."
   },
   "menuDownload": {
-    "message": "Télécharger avec SuperIDM"
+    "message": "Télécharger avec SuperTéléchargeur"
   },
   "capture": {
     "message": "Prendre en charge les téléchargements du navigateur"
@@ -24,13 +24,13 @@
     "message": "L'application a répondu par une erreur."
   },
   "unreachable": {
-    "message": "L'application est injoignable. Lancez « superidm-host install », puis redémarrez le navigateur."
+    "message": "L'application est injoignable. Lancez « supertelechargeur-host install », puis redémarrez le navigateur."
   },
   "lastFailed": {
     "message": "Dernier envoi en échec : $1"
   },
   "noAnswer": {
-    "message": "aucune réponse de SuperIDM"
+    "message": "aucune réponse de SuperTéléchargeur"
   },
   "mediaTitle": {
     "message": "Vidéos de cette page"
@@ -60,7 +60,7 @@
     "message": "Télécharger la sélection ($1)"
   },
   "linksSent": {
-    "message": "$1 envoyé(s) à SuperIDM"
+    "message": "$1 envoyé(s) à SuperTéléchargeur"
   },
   "linksBlocked": {
     "message": "Cette page ne peut pas être lue."

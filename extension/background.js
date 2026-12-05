@@ -1,9 +1,9 @@
-// Hands downloads over to the SuperIDM app through its native-messaging host.
+// Hands downloads over to the SuperTéléchargeur app through its native-messaging host.
 // One file for Chromium browsers (service worker) and Firefox (event page).
 
 const api = globalThis.browser ?? globalThis.chrome;
-const HOST = "com.superidm.host";
-const MENU_ID = "superidm-download";
+const HOST = "com.supertelechargeur.host";
+const MENU_ID = "supertelechargeur-download";
 const DEFAULTS = { capture: true, minSizeMb: 1 };
 
 async function settings() {

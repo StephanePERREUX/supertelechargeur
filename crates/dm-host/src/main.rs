@@ -2,7 +2,7 @@
 //! has a download to hand over. It drops the download in the queue database,
 //! makes sure the app is running, and answers.
 //!
-//! `superidm-host install` registers it with the browsers found on this
+//! `supertelechargeur-host install` registers it with the browsers found on this
 //! machine; without arguments it speaks the native-messaging protocol.
 
 mod install;
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
         }
         // Browsers pass arguments of their own (the calling extension).
         _ => {
-            let launch = std::env::var_os("SUPERIDM_NO_LAUNCH").is_none();
+            let launch = std::env::var_os("SUPERTELECHARGEUR_NO_LAUNCH").is_none();
             serve(
                 io::stdin().lock(),
                 io::stdout().lock(),
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("superidm-host: {error}");
+            eprintln!("supertelechargeur-host: {error}");
             ExitCode::FAILURE
         }
     }
@@ -147,7 +147,7 @@ fn launch_app() -> bool {
     let Ok(me) = std::env::current_exe() else {
         return false;
     };
-    let app = me.with_file_name(format!("superidm{}", std::env::consts::EXE_SUFFIX));
+    let app = me.with_file_name(format!("supertelechargeur{}", std::env::consts::EXE_SUFFIX));
     if !app.exists() {
         return false;
     }

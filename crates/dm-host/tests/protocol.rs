@@ -10,11 +10,11 @@ fn framed(json: &str) -> Vec<u8> {
 #[test]
 fn speaks_native_messaging_over_its_pipes() {
     let data = tempfile::tempdir().unwrap();
-    let mut host = Command::new(env!("CARGO_BIN_EXE_superidm-host"))
+    let mut host = Command::new(env!("CARGO_BIN_EXE_supertelechargeur-host"))
         // Browsers pass the calling extension as an argument.
         .arg("chrome-extension://ihalnhhlbcmiepnloapnffbiefafiipa/")
-        .env("SUPERIDM_DATA_DIR", data.path())
-        .env("SUPERIDM_NO_LAUNCH", "1")
+        .env("SUPERTELECHARGEUR_DATA_DIR", data.path())
+        .env("SUPERTELECHARGEUR_NO_LAUNCH", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -46,7 +46,7 @@ fn speaks_native_messaging_over_its_pipes() {
     }
     assert_eq!(replies.len(), 2, "{replies:?}");
     assert!(
-        replies[0].contains(r#""ok":true"#) && replies[0].contains("SuperIDM"),
+        replies[0].contains(r#""ok":true"#) && replies[0].contains("SuperTéléchargeur"),
         "{}",
         replies[0]
     );

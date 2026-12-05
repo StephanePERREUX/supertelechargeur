@@ -1,5 +1,7 @@
 //! FTP downloads (`ftp://user:password@host/path`): one connection, resumed
-//! with `REST` after an interruption or a network failure.
+//! with `REST` after an interruption or a network failure. `ftps://` and
+//! `ftpes://` encrypt the connection: TLS from the first byte on port 990,
+//! requested with `AUTH TLS` on any other port.
 
 use std::io::SeekFrom;
 use std::path::PathBuf;
@@ -8,9 +10,9 @@ use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
 use reqwest::Url;
-use suppaftp::FtpError;
-use suppaftp::tokio::AsyncFtpStream;
+use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream as AsyncFtpStream};
 use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -24,14 +26,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn is_ftp(url: &str) -> bool {
-    url.get(..6)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ftp://"))
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        ["ftp", "ftps", "ftpes"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Security {
+    None,
+    /// The connection starts in clear and is upgraded with `AUTH TLS`.
+    Explicit,
+    /// TLS from the first byte, the old way, on a port of its own.
+    Implicit,
 }
 
 #[derive(Debug, PartialEq)]
 struct Location {
     host: String,
     port: u16,
+    security: Security,
     user: String,
     password: String,
     /// Path of the file on the server, relative to the login directory.
@@ -56,6 +71,11 @@ fn locate(url: &str) -> Result<Location> {
             .ok_or_else(|| bad("no server name"))?
             .to_owned(),
         port: parsed.port().unwrap_or(21),
+        security: match (parsed.scheme(), parsed.port()) {
+            ("ftp", _) => Security::None,
+            ("ftps", Some(990)) => Security::Implicit,
+            _ => Security::Explicit,
+        },
         user,
         password,
         path,
@@ -84,9 +104,36 @@ impl From<std::io::Error> for Failure {
     }
 }
 
+/// Certificates are checked the way the system checks them for browsers.
+fn tls() -> std::result::Result<AsyncRustlsConnector, FtpError> {
+    use rustls_platform_verifier::ConfigVerifierExt;
+    let config = rustls::ClientConfig::with_platform_verifier()
+        .map_err(|error| FtpError::SecureError(error.to_string()))?;
+    Ok(suppaftp::tokio_rustls::TlsConnector::from(Arc::new(config)).into())
+}
+
 async fn connect(location: &Location) -> std::result::Result<AsyncFtpStream, Failure> {
     let address = (location.host.as_str(), location.port);
-    let mut ftp = timeout(CONNECT_TIMEOUT, AsyncFtpStream::connect(address))
+    let host = location.host.as_str();
+    let opening = async {
+        match location.security {
+            Security::None => AsyncFtpStream::connect(address).await,
+            Security::Explicit => {
+                let plain = AsyncFtpStream::connect(address).await?;
+                plain.into_secure(tls()?, host).await
+            }
+            Security::Implicit => {
+                let mut ftp =
+                    AsyncFtpStream::connect_secure_implicit(address, tls()?, host).await?;
+                // The library only asks for encrypted data on the explicit
+                // path; without this the file itself would travel in clear.
+                ftp.custom_command("PBSZ 0", &[Status::CommandOk]).await?;
+                ftp.custom_command("PROT P", &[Status::CommandOk]).await?;
+                Ok(ftp)
+            }
+        }
+    };
+    let mut ftp = timeout(CONNECT_TIMEOUT, opening)
         .await
         .map_err(|_| Failure::Retry("the server does not answer".into()))??;
     // Servers behind a router often announce an address that cannot be reached.
@@ -232,6 +279,7 @@ mod tests {
             Location {
                 host: "ftp.example.org".into(),
                 port: 21,
+                security: Security::None,
                 user: "anonymous".into(),
                 password: "anonymous@".into(),
                 path: "pub/My file.iso".into(),
@@ -246,6 +294,11 @@ mod tests {
             ),
             ("jo@home", "p:ss", 2121)
         );
+        assert!(is_ftp("ftps://host/a") && is_ftp("ftpes://host/a") && !is_ftp("sftp://host/a"));
+        let security = |url| locate(url).unwrap().security;
+        assert_eq!(security("ftps://host/a"), Security::Explicit);
+        assert_eq!(security("ftpes://host:2121/a"), Security::Explicit);
+        assert_eq!(security("ftps://host:990/a"), Security::Implicit);
         assert!(locate("ftp://host/").is_err());
         assert!(locate("ftp://host/folder/").is_err());
     }

@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "superidm-host"
+name = "supertelechargeur-host"
 path = "src/main.rs"
 
 [dependencies]
