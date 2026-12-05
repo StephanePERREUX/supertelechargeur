@@ -67,16 +67,43 @@ torrent pour n'en télécharger qu'une partie. Les colonnes « Débit » et
 se règle dans les options.
 
 Pendant un téléchargement, les morceaux déjà reçus sont partagés avec les
-autres pairs, comme le veut le protocole ; le partage s'arrête quand le
-téléchargement est terminé. Par défaut, aucun port n'est ouvert aux
-connexions entrantes ; l'option « accepter les connexions entrantes » en
-ouvre un et demande au routeur (UPnP) de le laisser passer.
+autres pairs, comme le veut le protocole. Le partage s'arrête quand le
+téléchargement est terminé, sauf avec l'option « partager une fois terminé » :
+il continue alors jusqu'au pourcentage envoyé choisi (100 % = autant envoyé
+que reçu, 0 = sans limite), jusqu'à « Arrêter », ou jusqu'à la fermeture de
+l'application. Il ne reprend pas au lancement suivant.
+
+Par défaut, aucun port n'est ouvert aux connexions entrantes ; l'option
+« accepter les connexions entrantes » en ouvre un et demande au routeur
+(UPnP) de le laisser passer. Le port peut être choisi ; s'il est déjà pris
+(par un autre torrent en cours, par exemple), un port libre est utilisé.
 
 ## Files d'attente
 
 En plus de la file principale, on peut créer des files nommées (menu
 Téléchargements → « Files d'attente… »), chacune avec son nombre de
 téléchargements simultanés et sa plage horaire.
+
+## Archives, doublons, mises à jour
+
+- Quand une archive ZIP, RAR ou 7z se termine, l'application propose de
+  l'extraire dans un dossier à côté d'elle (aussi : menu Fichier → « Extraire
+  l'archive »). Le ZIP est lu directement ; RAR et 7z passent par un
+  programme déjà installé : 7-Zip, unrar, ou le `tar` du système.
+- Une adresse déjà présente dans la liste est signalée avant d'être ajoutée
+  une seconde fois. Un lien envoyé deux fois par le navigateur pendant qu'il
+  attend ou se télécharge n'est pas mis deux fois en file.
+- Au démarrage, l'application demande à GitHub si une version plus récente
+  est publiée (désactivable dans Aide → « Rechercher des mises à jour… »).
+  Sous Windows elle télécharge l'installateur et le lance ; ailleurs elle
+  ouvre la page de téléchargement.
+
+## Extension : publication
+
+`python packaging/extension/build.py` prépare les archives pour le Chrome Web
+Store et pour Firefox ; la marche à suivre est dans
+[packaging/extension/STORE.md](packaging/extension/STORE.md), et ce que fait
+l'extension des données dans [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Licence
 

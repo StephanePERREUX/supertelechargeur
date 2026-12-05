@@ -53,6 +53,10 @@ jobs:
           tar -C target/installer -czf "target/installer/$name.tar.gz" "$name"
           rm -r "target/installer/$name"
 
+      - name: Extension archives for the stores
+        if: runner.os == 'Linux'
+        run: python3 packaging/extension/build.py target/installer
+
       - uses: softprops/action-gh-release@v2
         with:
           draft: true
