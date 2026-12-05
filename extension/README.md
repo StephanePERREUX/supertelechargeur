@@ -1,0 +1,45 @@
+# SuperIDM browser extension
+
+Sends downloads from Chrome, Edge, Brave, Chromium or Firefox (121+) to the
+SuperIDM app: automatically, or with **Download with SuperIDM** in the
+right-click menu of a link.
+
+## Setup
+
+1. Build the app and its bridge, which must stay side by side:
+
+   ```
+   cargo build --release -p dm-gui -p dm-host
+   ```
+
+2. Tell the browsers where the bridge is (per user, no admin rights):
+
+   ```
+   target/release/superidm-host install
+   ```
+
+   `--dry-run` shows what it would write. Run it again if you move the
+   programs; `superidm-host uninstall` undoes it.
+
+3. Load the extension from this folder:
+   - **Chrome / Edge / Brave**: `chrome://extensions` → enable *Developer
+     mode* → *Load unpacked* → choose this folder.
+   - **Firefox**: `about:debugging#/runtime/this-firefox` → *Load Temporary
+     Add-on* → choose `manifest.json`. To send cookies for sites behind a
+     login, allow *Access your data for all websites* in the extension's
+     permissions.
+
+4. Restart the browser, then open the extension's popup: it should say
+   *Connected to SuperIDM*.
+
+## How it works
+
+The extension passes the link, the page it came from and the site's cookies to
+`superidm-host`, which the browser starts on demand. The bridge adds the
+download to the app's queue and starts the app if it is not running. The
+browser's own download is only cancelled once the app has accepted it.
+
+The menu and the popup follow the browser's language (English and French;
+add a folder under `_locales/` for another one).
+
+Downloads that need a form submission (POST) cannot be taken over.

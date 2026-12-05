@@ -1,0 +1,19 @@
+[package]
+name = "dm-host"
+description = "Native-messaging host: receives downloads from the browser extension"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "superidm-host"
+path = "src/main.rs"
+
+[dependencies]
+dirs = "7.0.0"
+dm-core = { path = "../dm-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"

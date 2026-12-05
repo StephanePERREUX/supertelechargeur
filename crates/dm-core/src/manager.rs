@@ -1,0 +1,663 @@
+//! The download queue: several downloads at once, pause / resume / remove,
+//! all persisted in SQLite so the list survives a restart.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use reqwest::Client;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::{self, DownloadOptions, Error, Progress, Result};
+use crate::limiter::RateLimiter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Queued => "queued",
+            Status::Running => "running",
+            Status::Paused => "paused",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "paused" => Status::Paused,
+            "completed" => Status::Completed,
+            "failed" => Status::Failed,
+            // A download that was running when the app stopped goes back in the queue.
+            _ => Status::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Downloads running at the same time.
+    pub max_concurrent: usize,
+    /// Connections per download.
+    pub connections: usize,
+    /// Global cap in bytes per second; 0 means unlimited.
+    pub speed_limit: u64,
+    /// Where new downloads are saved by default.
+    pub download_dir: PathBuf,
+    /// Interface language code ("en", "fr"); empty follows the system.
+    #[serde(default)]
+    pub language: String,
+}
+
+impl Settings {
+    pub fn with_dir(download_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            max_concurrent: 3,
+            connections: 8,
+            speed_limit: 0,
+            download_dir: download_dir.into(),
+            language: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewDownload {
+    pub url: String,
+    pub dir: PathBuf,
+    pub file_name: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub sha256: Option<String>,
+}
+
+/// A snapshot of one download, for display.
+#[derive(Debug, Clone)]
+pub struct DownloadInfo {
+    pub id: i64,
+    pub url: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub status: Status,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    /// Bytes per second, 0 unless running.
+    pub speed: u64,
+    pub error: Option<String>,
+    /// The finished file once completed; where it will be before that.
+    pub path: Option<PathBuf>,
+}
+
+struct Entry {
+    id: i64,
+    request: NewDownload,
+    status: Status,
+    downloaded: u64,
+    total: Option<u64>,
+    error: Option<String>,
+    path: Option<PathBuf>,
+    /// Present while a task is alive, which can outlast `Status::Running`
+    /// for the moment a paused download takes to wind down.
+    task: Option<Task>,
+    removed: bool,
+    speed: SpeedMeter,
+}
+
+struct Task {
+    progress: Arc<Progress>,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct SpeedMeter {
+    last: Option<(Instant, u64)>,
+    speed: f64,
+}
+
+impl SpeedMeter {
+    const WINDOW: Duration = Duration::from_millis(400);
+
+    fn update(&mut self, bytes: u64) -> u64 {
+        let now = Instant::now();
+        match self.last {
+            None => self.last = Some((now, bytes)),
+            Some((then, before)) if now - then >= Self::WINDOW => {
+                let instant = bytes.saturating_sub(before) as f64 / (now - then).as_secs_f64();
+                self.speed = if self.speed == 0.0 {
+                    instant
+                } else {
+                    0.6 * self.speed + 0.4 * instant
+                };
+                self.last = Some((now, bytes));
+            }
+            Some(_) => {}
+        }
+        self.speed as u64
+    }
+}
+
+struct Inner {
+    db: Connection,
+    entries: Vec<Entry>,
+    settings: Settings,
+    /// Highest download id already looked at by `poll_external`.
+    seen: i64,
+    stopped: bool,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    client: Client,
+    limiter: Arc<RateLimiter>,
+    handle: Handle,
+}
+
+/// Cheap to clone; every clone drives the same queue.
+#[derive(Clone)]
+pub struct Manager {
+    shared: Arc<Shared>,
+}
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS downloads (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        url        TEXT NOT NULL,
+        dir        TEXT NOT NULL,
+        file_name  TEXT,
+        headers    TEXT NOT NULL DEFAULT '[]',
+        sha256     TEXT,
+        status     TEXT NOT NULL DEFAULT 'queued',
+        downloaded INTEGER NOT NULL DEFAULT 0,
+        total      INTEGER,
+        error      TEXT,
+        path       TEXT
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+";
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The product name: data folder, window title, browser integration.
+pub const APP_NAME: &str = "SuperIDM";
+
+/// Where the queue and its settings live. `SUPERIDM_DATA_DIR` relocates it,
+/// for portable installs and tests.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("SUPERIDM_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(APP_NAME)
+        })
+}
+
+/// The queue database inside [`data_dir`].
+pub fn database_path() -> PathBuf {
+    data_dir().join("downloads.db")
+}
+
+/// The user's Downloads folder, or the closest thing to it.
+pub fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Queues a download from another process (the browser bridge). A running
+/// [`Manager`] picks it up on its next [`Manager::poll_external`]; otherwise
+/// it starts the next time the queue is opened. An empty `request.dir` means
+/// "wherever the user saves downloads".
+pub fn enqueue(db_path: &Path, mut request: NewDownload) -> Result<i64> {
+    let db = open_db(db_path)?;
+    if request.dir.as_os_str().is_empty() {
+        request.dir = match saved_settings(&db)? {
+            Some(settings) => settings.download_dir,
+            None => default_download_dir(),
+        };
+    }
+    Ok(insert_request(&db, &request)?)
+}
+
+fn open_db(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = Connection::open(path)?;
+    db.execute_batch(SCHEMA)?;
+    Ok(db)
+}
+
+fn saved_settings(db: &Connection) -> rusqlite::Result<Option<Settings>> {
+    let json = db
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'settings'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+fn insert_request(db: &Connection, request: &NewDownload) -> rusqlite::Result<i64> {
+    let headers = serde_json::to_string(&request.headers).expect("headers serialise");
+    db.execute(
+        "INSERT INTO downloads (url, dir, file_name, headers, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            request.url,
+            path_text(&request.dir),
+            request.file_name,
+            headers,
+            request.sha256
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+/// Reads the downloads whose id is greater than `after`, oldest first.
+fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
+    let mut query = db.prepare(
+        "SELECT id, url, dir, file_name, headers, sha256, status, downloaded, total, error, path
+         FROM downloads WHERE id > ?1 ORDER BY id",
+    )?;
+    let rows = query.query_map([after], |row| {
+        Ok(Entry {
+            id: row.get(0)?,
+            request: NewDownload {
+                url: row.get(1)?,
+                dir: PathBuf::from(row.get::<_, String>(2)?),
+                file_name: row.get(3)?,
+                headers: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
+                sha256: row.get(5)?,
+            },
+            status: Status::parse(&row.get::<_, String>(6)?),
+            downloaded: row.get::<_, i64>(7)? as u64,
+            total: row.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+            error: row.get(9)?,
+            path: row.get::<_, Option<String>>(10)?.map(PathBuf::from),
+            task: None,
+            removed: false,
+            speed: SpeedMeter::default(),
+        })
+    })?;
+    rows.collect()
+}
+
+impl Manager {
+    /// Opens (or creates) the queue stored at `db_path` and restarts whatever
+    /// was in progress. `defaults` only applies until settings have been saved.
+    /// Downloads run on `handle`'s runtime.
+    pub fn open(db_path: &Path, handle: Handle, defaults: Settings) -> Result<Self> {
+        let db = open_db(db_path)?;
+        let settings = saved_settings(&db)?.unwrap_or(defaults);
+        let entries = load_entries(&db, 0)?;
+        let seen = entries.last().map_or(0, |entry| entry.id);
+
+        let manager = Self {
+            shared: Arc::new(Shared {
+                limiter: Arc::new(RateLimiter::new(settings.speed_limit)),
+                inner: Mutex::new(Inner {
+                    db,
+                    entries,
+                    settings,
+                    seen,
+                    stopped: false,
+                }),
+                client: engine::default_client()?,
+                handle,
+            }),
+        };
+        manager.shared.schedule();
+        Ok(manager)
+    }
+
+    /// Queues a download; it starts as soon as a slot is free.
+    pub fn add(&self, request: NewDownload) -> Result<i64> {
+        let id = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let id = insert_request(&inner.db, &request)?;
+            inner.entries.push(Entry {
+                id,
+                request,
+                status: Status::Queued,
+                downloaded: 0,
+                total: None,
+                error: None,
+                path: None,
+                task: None,
+                removed: false,
+                speed: SpeedMeter::default(),
+            });
+            id
+        };
+        self.shared.schedule();
+        Ok(id)
+    }
+
+    /// Adopts downloads another process queued with [`enqueue`]. Cheap enough
+    /// to call on every interface refresh.
+    pub fn poll_external(&self) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let rows = match load_entries(&inner.db, inner.seen) {
+                Ok(rows) => rows,
+                Err(error) => return report(Err::<(), _>(error)),
+            };
+            for entry in rows {
+                inner.seen = entry.id;
+                // Our own additions are in the database too.
+                if !inner.entries.iter().any(|known| known.id == entry.id) {
+                    inner.entries.push(entry);
+                }
+            }
+        }
+        self.shared.schedule();
+    }
+
+    /// Stops a running or queued download; its progress is kept.
+    pub fn pause(&self, id: i64) {
+        self.shared.with_entry(id, |entry| {
+            if matches!(entry.status, Status::Running | Status::Queued) {
+                entry.status = Status::Paused;
+                if let Some(task) = &entry.task {
+                    task.cancel.cancel();
+                }
+            }
+        });
+        self.shared.schedule();
+    }
+
+    /// Puts a paused or failed download back in the queue.
+    pub fn resume(&self, id: i64) {
+        self.shared.with_entry(id, |entry| {
+            if matches!(entry.status, Status::Paused | Status::Failed) {
+                entry.status = Status::Queued;
+                entry.error = None;
+            }
+        });
+        self.shared.schedule();
+    }
+
+    /// Takes a download off the list and deletes its partial data. A finished
+    /// file is never deleted.
+    pub fn remove(&self, id: i64) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
+                return;
+            };
+            let entry = &mut inner.entries[index];
+            if let Some(task) = &entry.task {
+                // The task still owns the files; `finished` completes the removal.
+                entry.removed = true;
+                entry.status = Status::Paused;
+                task.cancel.cancel();
+            } else {
+                inner.delete(index);
+            }
+        }
+        self.shared.schedule();
+    }
+
+    /// Snapshot of every download, oldest first.
+    pub fn list(&self) -> Vec<DownloadInfo> {
+        let mut inner = self.shared.inner.lock().unwrap();
+        inner
+            .entries
+            .iter_mut()
+            .filter(|entry| !entry.removed)
+            .map(|entry| {
+                entry.sync_with_task();
+                let speed = match entry.status {
+                    Status::Running => entry.speed.update(entry.downloaded),
+                    _ => {
+                        entry.speed = SpeedMeter::default();
+                        0
+                    }
+                };
+                DownloadInfo {
+                    id: entry.id,
+                    url: entry.request.url.clone(),
+                    name: entry.display_name(),
+                    dir: entry.request.dir.clone(),
+                    status: entry.status,
+                    downloaded: entry.downloaded,
+                    total: entry.total,
+                    speed,
+                    error: entry.error.clone(),
+                    path: entry.path.clone(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.shared.inner.lock().unwrap().settings.clone()
+    }
+
+    /// The speed limit applies at once; the other settings apply to the next
+    /// downloads that start.
+    pub fn set_settings(&self, settings: Settings) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            self.shared.limiter.set_rate(settings.speed_limit);
+            let json = serde_json::to_string(&settings).expect("settings serialise");
+            report(inner.db.execute(
+                "INSERT INTO settings (key, value) VALUES ('settings', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![json],
+            ));
+            inner.settings = settings;
+        }
+        self.shared.schedule();
+    }
+
+    /// Stops every running download, saving its progress, and waits for them
+    /// to wind down. They start again the next time the queue is opened.
+    pub async fn shutdown(&self) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            inner.stopped = true;
+            for entry in &mut inner.entries {
+                if let Some(task) = &entry.task {
+                    task.cancel.cancel();
+                }
+            }
+        }
+        let busy = || {
+            let inner = self.shared.inner.lock().unwrap();
+            inner.entries.iter().any(|entry| entry.task.is_some())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while busy() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The queue must keep working when a bookkeeping write fails, so such
+/// failures are reported rather than propagated.
+fn report<T>(result: rusqlite::Result<T>) {
+    if let Err(error) = result {
+        eprintln!("download queue: database write failed: {error}");
+    }
+}
+
+impl Entry {
+    fn sync_with_task(&mut self) {
+        // Until the task has settled on a file it has nothing to report, and
+        // the figures saved from the previous run are the ones to show.
+        if let Some(task) = &self.task
+            && let Some(path) = task.progress.path()
+        {
+            self.downloaded = task.progress.downloaded();
+            self.total = task.progress.total().or(self.total);
+            self.path = Some(path);
+        }
+    }
+
+    fn display_name(&self) -> String {
+        let from_path = self.path.as_deref().and_then(Path::file_name);
+        if let Some(name) = from_path {
+            return name.to_string_lossy().into_owned();
+        }
+        if let Some(name) = &self.request.file_name {
+            return name.clone();
+        }
+        let url = self
+            .request
+            .url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default();
+        match url.trim_end_matches('/').rsplit('/').next() {
+            Some(last) if !last.is_empty() && !last.contains(':') => last.to_owned(),
+            _ => self.request.url.clone(),
+        }
+    }
+}
+
+impl Inner {
+    fn persist(&self, entry: &Entry) {
+        report(self.db.execute(
+            "UPDATE downloads SET status = ?2, downloaded = ?3, total = ?4, error = ?5, path = ?6
+             WHERE id = ?1",
+            params![
+                entry.id,
+                entry.status.as_str(),
+                entry.downloaded as i64,
+                entry.total.map(|n| n as i64),
+                entry.error,
+                entry.path.as_deref().map(path_text),
+            ],
+        ));
+    }
+
+    /// Forgets the entry at `index`, along with any partial data it left.
+    fn delete(&mut self, index: usize) {
+        let entry = self.entries.remove(index);
+        if entry.status != Status::Completed
+            && let Some(path) = &entry.path
+        {
+            engine::remove_partial(path);
+        }
+        report(
+            self.db
+                .execute("DELETE FROM downloads WHERE id = ?1", params![entry.id]),
+        );
+    }
+}
+
+impl Shared {
+    fn with_entry(&self, id: i64, change: impl FnOnce(&mut Entry)) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(index) = inner.entries.iter().position(|e| e.id == id) {
+            change(&mut inner.entries[index]);
+            inner.persist(&inner.entries[index]);
+        }
+    }
+
+    /// Starts queued downloads, oldest first, while slots are free.
+    fn schedule(self: &Arc<Self>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        loop {
+            let running = inner
+                .entries
+                .iter()
+                .filter(|e| e.status == Status::Running)
+                .count();
+            if running >= inner.settings.max_concurrent.max(1) {
+                break;
+            }
+            // An entry whose previous task is still winding down has to wait
+            // for it: both would otherwise fight over the same partial file.
+            let Some(index) = inner
+                .entries
+                .iter()
+                .position(|e| e.status == Status::Queued && e.task.is_none())
+            else {
+                break;
+            };
+
+            let progress = Arc::new(Progress::default());
+            let cancel = CancellationToken::new();
+            let connections = inner.settings.connections;
+            let entry = &mut inner.entries[index];
+            entry.status = Status::Running;
+            entry.error = None;
+            entry.task = Some(Task {
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            });
+
+            let mut opts = DownloadOptions::new(&entry.request.url, &entry.request.dir);
+            opts.file_name = entry.request.file_name.clone();
+            opts.headers = entry.request.headers.clone();
+            opts.sha256 = entry.request.sha256.clone();
+            opts.connections = connections;
+            opts.limiter = Some(self.limiter.clone());
+
+            let id = entry.id;
+            inner.persist(&inner.entries[index]);
+            let shared = self.clone();
+            self.handle.spawn(async move {
+                let result = engine::download(&shared.client, &opts, progress, cancel).await;
+                shared.finished(id, result);
+            });
+        }
+    }
+
+    fn finished(self: &Arc<Self>, id: i64, result: Result<PathBuf>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
+                return;
+            };
+            let entry = &mut inner.entries[index];
+            entry.sync_with_task();
+            entry.task = None;
+            match result {
+                Ok(path) => {
+                    entry.status = Status::Completed;
+                    entry.path = Some(path);
+                }
+                // Paused, removed or shutting down: the status already says which.
+                Err(Error::Cancelled) => {}
+                // Only a download nobody stopped in the meantime has failed.
+                Err(error) if entry.status == Status::Running => {
+                    entry.status = Status::Failed;
+                    entry.error = Some(error.to_string());
+                }
+                Err(_) => {}
+            }
+            // Interrupted by a shutdown: back in the queue for the next launch.
+            if entry.status == Status::Running {
+                entry.status = Status::Queued;
+            }
+            if entry.removed {
+                inner.delete(index);
+            } else {
+                inner.persist(&inner.entries[index]);
+            }
+        }
+        self.schedule();
+    }
+}

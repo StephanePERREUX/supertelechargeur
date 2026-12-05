@@ -1,0 +1,18 @@
+[package]
+name = "dm-gui"
+description = "Desktop interface (iced) for dm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "superidm"
+path = "src/main.rs"
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+iced = { version = "0.14.0", features = ["tokio"] }
+open = "5.4.5"
+rfd = "0.18.0"
+sys-locale = "0.3.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
