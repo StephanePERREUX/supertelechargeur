@@ -105,6 +105,9 @@ pub struct Settings {
     /// Look for a newer version when the app starts.
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// Offer to unpack an archive when its download finishes.
+    #[serde(default = "yes")]
+    pub offer_extract: bool,
 }
 
 fn yes() -> bool {
@@ -165,6 +168,7 @@ impl Settings {
             seed: false,
             seed_ratio: default_seed_ratio(),
             check_updates: true,
+            offer_extract: true,
         }
     }
 

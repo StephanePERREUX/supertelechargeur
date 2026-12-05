@@ -3,6 +3,7 @@
 //! persistent queue running several downloads at once. Front-ends (CLI, GUI,
 //! browser bridge) only talk to this crate.
 
+mod archive;
 mod command;
 mod dash;
 mod engine;
@@ -17,6 +18,7 @@ mod manager;
 mod torrent;
 mod update;
 
+pub use archive::{extract, is_archive};
 pub use command::FILE_PLACEHOLDER;
 pub use engine::{
     DownloadOptions, Error, Progress, Result, Seed, client_with_proxy, default_client, download,

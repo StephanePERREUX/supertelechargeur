@@ -51,6 +51,8 @@ pub enum Error {
     Ftp(String),
     #[error("this stream cannot be downloaded: {0}")]
     Stream(String),
+    #[error("cannot extract the archive: {0}")]
+    Archive(String),
     #[error("cannot check for updates: {0}")]
     Update(String),
     #[error("a download task crashed: {0}")]

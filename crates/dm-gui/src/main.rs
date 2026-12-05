@@ -415,6 +415,8 @@ enum Dialog {
     Queues,
     Browsers,
     Update,
+    /// An archive has just finished: offer to unpack it.
+    Extract,
 }
 
 /// Where the search for a newer version stands.
@@ -438,6 +440,8 @@ enum Action {
     Stop,
     Delete,
     OpenFolder,
+    /// Unpack the selected archive.
+    Extract,
     ResumeAll,
     StopAll,
     DeleteCompleted,
@@ -515,6 +519,10 @@ enum Message {
     OpenExtensionFolder,
     IncomingToggled(bool),
     SeedToggled(bool),
+    OfferExtractToggled(bool),
+    /// Unpack the archive of that download.
+    Extract(i64),
+    Extracted(Result<PathBuf, String>),
     /// Select the download that already has the address being added.
     ShowDuplicate,
     OpenDuplicate,
@@ -682,6 +690,13 @@ struct App {
     /// BitTorrent upload limit as typed, in KB/s.
     upload_limit: String,
     seed_ratio: String,
+    /// Downloads already seen finished, so that each is offered once.
+    finished: std::collections::HashSet<i64>,
+    /// The finished archive being offered for unpacking.
+    offered: Option<i64>,
+    extracting: bool,
+    /// Good news from the last command, for the status bar.
+    notice: Option<String>,
     /// The download found to have the address being added; adding again
     /// goes ahead.
     duplicate: Option<i64>,
@@ -709,8 +724,9 @@ impl App {
             0 => String::new(),
             bytes => (bytes / 1024).max(1).to_string(),
         };
+        let manager_items = manager.list();
         Self {
-            items: manager.list(),
+            items: manager_items.clone(),
             language: Language::resolve(&settings.language),
             manager,
             settings,
@@ -738,6 +754,10 @@ impl App {
             contents: None,
             listing: None,
             seed_ratio,
+            finished: finished_ids(&manager_items),
+            offered: None,
+            extracting: false,
+            notice: None,
             duplicate: None,
             torrent_port,
             upload_limit: match settings_upload {
@@ -859,6 +879,9 @@ impl App {
                     || self.selected_item().is_some_and(sharing)
             }
             Action::Delete | Action::OpenFolder | Action::MoveTo(_) => selected.is_some(),
+            Action::Extract => {
+                !self.extracting && self.selected_item().is_some_and(is_finished_archive)
+            }
             Action::ResumeAll => any(&[Status::Paused, Status::Failed]),
             Action::StopAll => {
                 any(&[Status::Running, Status::Queued]) || self.items.iter().any(sharing)
@@ -1243,6 +1266,43 @@ impl App {
                     self.dialog = None;
                 }
             }
+            Message::OfferExtractToggled(offer) => {
+                self.settings.offer_extract = offer;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::Extract(id) => {
+                if matches!(self.dialog, Some(Dialog::Extract)) {
+                    self.dialog = None;
+                }
+                let archive = self.items.iter().find(|item| item.id == id);
+                let Some(archive) = archive.and_then(|item| item.path.clone()) else {
+                    return Task::none();
+                };
+                self.extracting = true;
+                self.error = None;
+                self.notice = Some(format!("{}…", t.extracting));
+                let (done, unpacked) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let outcome = dm_core::extract(&archive).map_err(|error| error.to_string());
+                    done.send(outcome)
+                });
+                return Task::perform(unpacked, |outcome| {
+                    Message::Extracted(outcome.unwrap_or_else(|_| Err(String::new())))
+                });
+            }
+            Message::Extracted(outcome) => {
+                self.extracting = false;
+                match outcome {
+                    Ok(folder) => {
+                        self.notice = Some(format!("{}: {}", t.extracted_to, folder.display()));
+                        let _ = open::that(folder);
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.error = Some(self.language.error(&error));
+                    }
+                }
+            }
             Message::SeedToggled(seed) => {
                 self.settings.seed = seed;
                 self.manager.set_settings(self.settings.clone());
@@ -1290,6 +1350,18 @@ impl App {
             Message::FolderPicked(None) => {}
         }
         self.items = self.manager.list();
+        // An archive that has just finished: offer once to unpack it.
+        for item in &self.items {
+            if item.status == Status::Completed
+                && self.finished.insert(item.id)
+                && self.settings.offer_extract
+                && self.dialog.is_none()
+                && is_finished_archive(item)
+            {
+                self.offered = Some(item.id);
+                self.dialog = Some(Dialog::Extract);
+            }
+        }
         if !self.ffmpeg_offered && self.dialog.is_none() && self.items.iter().any(needs_ffmpeg) {
             self.ffmpeg_offered = true;
             self.error = None;
@@ -1324,6 +1396,10 @@ impl App {
                     self.update = UpdateState::Checking;
                     return Some(check_for_update(true));
                 }
+            }
+            Action::Extract => {
+                let id = self.selected?;
+                return Some(Task::done(Message::Extract(id)));
             }
             Action::Browsers => {
                 self.browsers = None;
@@ -1490,6 +1566,7 @@ impl App {
                 Dialog::Queues => self.queues_dialog(t),
                 Dialog::Browsers => self.browsers_dialog(t),
                 Dialog::Update => self.update_dialog(t),
+                Dialog::Extract => self.extract_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -1532,6 +1609,7 @@ impl App {
                 entry(t.resume, Action::Resume),
                 None,
                 entry(t.open_folder, Action::OpenFolder),
+                entry(t.extract, Action::Extract),
             ]
             .into_iter()
             .chain(self.move_entries(t))
@@ -1874,11 +1952,13 @@ impl App {
                     .1
                     .is_some_and(|schedule| !schedule.contains(self.minute))
         });
-        let left = match problem {
-            Some(problem) => text(problem).size(12).style(text::danger),
+        let notice = self.notice.as_ref().filter(|_| self.dialog.is_none());
+        let left = match (problem, notice) {
+            (Some(problem), _) => text(problem).size(12).style(text::danger),
+            (None, Some(notice)) => text(notice).size(12),
             // Queued downloads held back by the schedule deserve a word.
-            None if held => text(t.schedule_waiting).size(12),
-            None => text(format!("{} {}", self.items.len(), t.downloads)).size(12),
+            (None, None) if held => text(t.schedule_waiting).size(12),
+            (None, None) => text(format!("{} {}", self.items.len(), t.downloads)).size(12),
         };
         let speed: u64 = self.items.iter().map(|item| item.speed).sum();
         let right = if speed > 0 {
@@ -2036,6 +2116,30 @@ impl App {
                 .spacing(8),
             )
             .into()
+    }
+
+    fn extract_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let archive = self.items.iter().find(|item| Some(item.id) == self.offered);
+        let name = archive.map(|item| item.name.as_str()).unwrap_or_default();
+        let mut buttons = row![space::horizontal()].spacing(8);
+        if let Some(item) = archive {
+            buttons = buttons.push(
+                button(text(t.extract).size(13))
+                    .on_press(Message::Extract(item.id))
+                    .padding([6, 16]),
+            );
+        }
+        column![
+            text(t.extract_title).size(16),
+            text(format!("{name} — {}", t.extract_offer)).size(13),
+            checkbox(self.settings.offer_extract)
+                .label(t.extract_always_offer)
+                .text_size(13)
+                .on_toggle(Message::OfferExtractToggled),
+            buttons.push(close_button(t)),
+        ]
+        .spacing(12)
+        .into()
     }
 
     fn update_dialog(&self, t: &'static Text) -> Element<'_, Message> {
@@ -2393,11 +2497,19 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
-            checkbox(self.settings.dark)
-                .label(t.dark_theme)
+            checkbox(self.settings.offer_extract)
+                .label(t.extract_always_offer)
                 .text_size(13)
-                .on_toggle(Message::DarkToggled),
-            row![space::horizontal(), close_button(t)],
+                .on_toggle(Message::OfferExtractToggled),
+            row![
+                checkbox(self.settings.dark)
+                    .label(t.dark_theme)
+                    .text_size(13)
+                    .on_toggle(Message::DarkToggled),
+                space::horizontal(),
+                close_button(t)
+            ]
+            .align_y(Center),
         ]
         .spacing(12)
         .into()
@@ -2482,6 +2594,17 @@ fn same_address(known: &str, typed: &str) -> bool {
         }
     };
     plain(known) == plain(typed)
+}
+
+fn finished_ids(items: &[DownloadInfo]) -> std::collections::HashSet<i64> {
+    let finished = items.iter().filter(|item| item.status == Status::Completed);
+    finished.map(|item| item.id).collect()
+}
+
+/// A finished download that is an archive still on the disk.
+fn is_finished_archive(item: &DownloadInfo) -> bool {
+    let archive = item.path.as_ref().filter(|path| dm_core::is_archive(path));
+    item.status == Status::Completed && archive.is_some_and(|path| path.is_file())
 }
 
 fn status_cell(item: &DownloadInfo, t: &Text) -> String {
@@ -2858,6 +2981,41 @@ mod tests {
         assert_eq!(ui.list().len(), 2);
         assert!(same_address("magnet:?xt=a#b", " magnet:?xt=a#b"));
         assert!(!same_address("magnet:?xt=a#b", "magnet:?xt=a#c"));
+    }
+
+    #[test]
+    fn a_finished_archive_is_offered_for_extraction_once() {
+        let mut ui = Session::new();
+        let dir = ui._dir.path().to_owned();
+        let archive = dir.join("Photos.zip");
+        std::fs::write(&archive, b"not really a zip").unwrap();
+        let finished = |id, path: &std::path::Path| DownloadInfo {
+            id,
+            path: Some(path.to_owned()),
+            ..item("x", Status::Completed)
+        };
+        assert!(is_finished_archive(&finished(1, &archive)));
+        assert!(!is_finished_archive(&finished(1, &dir.join("gone.zip"))));
+        assert!(!is_finished_archive(&finished(1, &dir.join("queue.db"))));
+        assert!(!is_finished_archive(&DownloadInfo {
+            status: Status::Running,
+            ..finished(1, &archive)
+        }));
+
+        // The window with the offer: declining it and unticking the box.
+        ui.app.offered = Some(1);
+        ui.app.dialog = Some(Dialog::Extract);
+        assert!(ui.shows("Archive downloaded"));
+        ui.click("Offer to extract archives (ZIP, RAR, 7z) when they finish");
+        assert!(!ui.app.manager.settings().offer_extract);
+        ui.click("Close");
+        assert!(!ui.shows("Archive downloaded"));
+
+        // The menu entry is there, and does nothing without a finished archive.
+        ui.click("File");
+        assert!(ui.shows("Extract the archive"));
+        ui.click("Extract the archive");
+        assert!(!ui.app.extracting);
     }
 
     #[test]

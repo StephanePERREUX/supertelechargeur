@@ -141,6 +141,12 @@ pub struct Text {
     pub sort_by_type: &'static str,
     pub torrent_incoming: &'static str,
     pub seed_after: &'static str,
+    pub extract: &'static str,
+    pub extract_title: &'static str,
+    pub extract_offer: &'static str,
+    pub extract_always_offer: &'static str,
+    pub extracting: &'static str,
+    pub extracted_to: &'static str,
     pub already_listed: &'static str,
     pub show_it: &'static str,
     pub open_file: &'static str,
@@ -296,6 +302,12 @@ static ENGLISH: Text = Text {
     show_it: "Show it",
     open_file: "Open the file",
     download_again: "Download again",
+    extract: "Extract the archive",
+    extract_title: "Archive downloaded",
+    extract_offer: "extract it into a folder next to it?",
+    extract_always_offer: "Offer to extract archives (ZIP, RAR, 7z) when they finish",
+    extracting: "Extracting",
+    extracted_to: "Extracted to",
     seed_after: "BitTorrent: keep sharing when done",
     seed_until: "until",
     sharing: "Sharing",
@@ -446,6 +458,12 @@ static FRENCH: Text = Text {
     show_it: "L'afficher",
     open_file: "Ouvrir le fichier",
     download_again: "Télécharger à nouveau",
+    extract: "Extraire l'archive",
+    extract_title: "Archive téléchargée",
+    extract_offer: "l'extraire dans un dossier à côté ?",
+    extract_always_offer: "Proposer d'extraire les archives (ZIP, RAR, 7z) terminées",
+    extracting: "Extraction",
+    extracted_to: "Extrait dans",
     seed_after: "BitTorrent : partager une fois terminé",
     seed_until: "jusqu'à",
     sharing: "Partage",
@@ -517,7 +535,11 @@ static FRENCH: Text = Text {
 /// reports in English and the queue remembers that text; it is translated
 /// when shown. Each entry is the start of a message: what follows it (a
 /// status code, a system message) is kept as it is.
-const FRENCH_ERRORS: [(&str, &str); 15] = [
+const FRENCH_ERRORS: [(&str, &str); 16] = [
+    (
+        "cannot extract the archive: ",
+        "Impossible d'extraire l'archive : ",
+    ),
     (
         "cannot check for updates: ",
         "Impossible de rechercher les mises à jour : ",
