@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::filename;
 use crate::limiter::RateLimiter;
-use crate::{dash, ftp, hls};
+use crate::{dash, ftp, hls, torrent};
 
 const MAX_CONNECTIONS: usize = 32;
 /// Below this size an extra connection costs more than it saves.
@@ -45,6 +45,8 @@ pub enum Error {
     FfmpegMissing,
     #[error("this site cannot be explored: {0}")]
     Grab(String),
+    #[error("BitTorrent error: {0}")]
+    Torrent(String),
     #[error("FTP error: {0}")]
     Ftp(String),
     #[error("this stream cannot be downloaded: {0}")]
@@ -74,6 +76,11 @@ pub struct DownloadOptions {
     pub sha256: Option<String>,
     /// Shared bandwidth cap; share one limiter between downloads for a global cap.
     pub limiter: Option<Arc<RateLimiter>>,
+    /// BitTorrent: peers to contact besides those found for the torrent.
+    pub peers: Vec<std::net::SocketAddr>,
+    /// BitTorrent: look for peers (trackers, DHT, local network). Without
+    /// it only `peers` are used.
+    pub torrent_discovery: bool,
 }
 
 impl DownloadOptions {
@@ -87,6 +94,8 @@ impl DownloadOptions {
             headers: Vec::new(),
             sha256: None,
             limiter: None,
+            peers: Vec::new(),
+            torrent_discovery: true,
         }
     }
 
@@ -187,6 +196,15 @@ pub async fn download(
     progress: Arc<Progress>,
     cancel: CancellationToken,
 ) -> Result<PathBuf> {
+    if torrent::is_magnet(&opts.url) {
+        let source = torrent::Source::Magnet(opts.url.clone());
+        // Every piece of a torrent is checked against its own checksums.
+        return torrent::download(source, opts, &progress, &cancel).await;
+    }
+    if let Some(file) = torrent::local_file(&opts.url) {
+        let source = torrent::Source::File(tokio::fs::read(file).await?);
+        return torrent::download(source, opts, &progress, &cancel).await;
+    }
     if ftp::is_ftp(&opts.url) {
         let target = ftp::download(opts, &progress, &cancel).await?;
         return verified(target, opts).await;
@@ -209,6 +227,12 @@ pub async fn download(
     if hls::is_playlist(&opts.url, content_type) {
         let target = hls::download(client, opts, &progress, &cancel).await?;
         return verified(target, opts).await;
+    }
+    if torrent::is_torrent_file(&opts.url, content_type) {
+        let description = opts.get_url(client, &opts.url).send().await?;
+        let bytes = description.error_for_status()?.bytes().await?.to_vec();
+        let source = torrent::Source::File(bytes);
+        return torrent::download(source, opts, &progress, &cancel).await;
     }
     if dash::is_manifest(&opts.url, content_type) {
         let target = dash::download(client, opts, &progress, &cancel).await?;

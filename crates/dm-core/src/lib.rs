@@ -14,6 +14,7 @@ mod hls;
 mod kind;
 mod limiter;
 mod manager;
+mod torrent;
 
 pub use command::FILE_PLACEHOLDER;
 pub use engine::{
@@ -32,3 +33,4 @@ pub use manager::{
 };
 pub use reqwest::Client;
 pub use tokio_util::sync::CancellationToken;
+pub use torrent::local_torrent_url;

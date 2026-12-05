@@ -1,0 +1,115 @@
+//! BitTorrent downloads from a seeder running in this process. Peers are
+//! given by address, so nothing here touches the network outside the machine.
+
+mod common;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Config, payload, serve};
+use dm_core::{CancellationToken, DownloadOptions, Progress, default_client, download};
+use librqbit::{
+    CreateTorrentOptions, CreateTorrentResult, ListenerOptions, Session, SessionOptions,
+};
+
+/// Shares `path` (a file or a folder) and says where peers can reach it.
+async fn seed(path: &Path) -> (Arc<Session>, CreateTorrentResult, SocketAddr) {
+    let options = SessionOptions {
+        dht: None,
+        disable_trackers: true,
+        disable_local_service_discovery: true,
+        persistence: None,
+        listen: Some(ListenerOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ListenerOptions::default()
+        }),
+        ..SessionOptions::default()
+    };
+    let session = Session::new_with_opts(path.parent().unwrap().to_owned(), options)
+        .await
+        .unwrap();
+    let (torrent, _handle) = session
+        .create_and_serve_torrent(path, CreateTorrentOptions::default())
+        .await
+        .unwrap();
+    let port = session.listen_addr().unwrap().port();
+    (session, torrent, SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+fn options(url: String, dir: &Path, peer: SocketAddr) -> DownloadOptions {
+    let mut opts = DownloadOptions::new(url, dir);
+    opts.peers = vec![peer];
+    opts.torrent_discovery = false;
+    opts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn torrent_file_of_several_files_fills_a_folder() {
+    let source = tempfile::tempdir().unwrap();
+    let album = source.path().join("album");
+    std::fs::create_dir_all(album.join("extras")).unwrap();
+    let (first, second) = (payload(700_000), payload(90_001));
+    std::fs::write(album.join("one.bin"), &*first).unwrap();
+    std::fs::write(album.join("extras").join("two.bin"), &*second).unwrap();
+    let (seeder, torrent, peer) = seed(&album).await;
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/files/album.torrent".to_owned(),
+        torrent.as_bytes().unwrap().to_vec(),
+    );
+    let server = serve(
+        payload(10),
+        Config {
+            routes,
+            ..Config::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(server.url("album.torrent"), dir.path(), peer);
+    let progress = Arc::new(Progress::default());
+
+    let client = default_client().unwrap();
+    let fetching = download(&client, &opts, progress.clone(), CancellationToken::new());
+    let path = tokio::time::timeout(Duration::from_secs(60), fetching)
+        .await
+        .expect("the torrent did not finish in time")
+        .unwrap();
+
+    assert_eq!(path, dir.path().join("album"));
+    assert!(std::fs::read(path.join("one.bin")).unwrap() == *first);
+    assert!(std::fs::read(path.join("extras").join("two.bin")).unwrap() == *second);
+    assert_eq!(
+        (progress.downloaded(), progress.total()),
+        (790_001, Some(790_001))
+    );
+    seeder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_link_of_one_file_saves_that_file_and_resumes() {
+    let source = tempfile::tempdir().unwrap();
+    let data = payload(1_200_000);
+    std::fs::write(source.path().join("song.bin"), &*data).unwrap();
+    let (seeder, torrent, peer) = seed(&source.path().join("song.bin")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(torrent.as_magnet().to_string(), dir.path(), peer);
+    let client = default_client().unwrap();
+
+    // Half of the file is already there, as after an interruption.
+    std::fs::write(dir.path().join("song.bin"), &data[..600_000]).unwrap();
+
+    let fetching = download(&client, &opts, Arc::default(), CancellationToken::new());
+    let path = tokio::time::timeout(Duration::from_secs(60), fetching)
+        .await
+        .expect("the torrent did not finish in time")
+        .unwrap();
+
+    assert_eq!(path, dir.path().join("song.bin"));
+    assert!(std::fs::read(&path).unwrap() == *data);
+    seeder.stop().await;
+}

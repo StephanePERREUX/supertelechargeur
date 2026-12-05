@@ -117,9 +117,11 @@ fn handle(message: &[u8], db: &Path, launch: bool) -> Value {
             headers,
         } => {
             let url = url.trim().to_owned();
-            let known = ["http://", "https://", "ftp://"];
+            let known = [
+                "http://", "https://", "ftp://", "ftps://", "ftpes://", "magnet:?",
+            ];
             if !known.iter().any(|scheme| url.starts_with(scheme)) {
-                return failure("only http, https and ftp links can be downloaded".into());
+                return failure("only http, https, ftp and magnet links can be downloaded".into());
             }
             let request = NewDownload {
                 url,

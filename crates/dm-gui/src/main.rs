@@ -491,9 +491,11 @@ fn local_minute() -> u16 {
 }
 
 fn is_link(text: &str) -> bool {
-    ["http://", "https://", "ftp://"]
-        .iter()
-        .any(|scheme| text.starts_with(scheme))
+    [
+        "http://", "https://", "ftp://", "ftps://", "ftpes://", "magnet:?",
+    ]
+    .iter()
+    .any(|scheme| text.starts_with(scheme))
         && !text.contains(char::is_whitespace)
 }
 
@@ -601,6 +603,19 @@ impl App {
     /// link goes through the usual dialog, several are queued at once.
     fn dropped(&mut self, path: &std::path::Path) {
         let t = self.language.text();
+        // A torrent file is a download in itself.
+        if let Some(url) = dm_core::local_torrent_url(path) {
+            let request = NewDownload {
+                url,
+                dir: self.settings.download_dir.clone(),
+                ..NewDownload::default()
+            };
+            match self.manager.add(request) {
+                Ok(id) => self.selected = Some(id),
+                Err(error) => self.error = Some(format!("{}: {error}", t.cannot_add)),
+            }
+            return;
+        }
         let small =
             std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DROPPED_FILE);
         let content = small.then(|| std::fs::read(path).ok()).flatten();
@@ -1737,6 +1752,10 @@ mod tests {
         assert!(!is_link("https://example.org/a b"));
         assert!(is_link("ftp://example.org/a"));
         assert!(!is_link("file:///etc/passwd"));
+        assert!(is_link(
+            "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
+        ));
+        assert!(is_link("ftps://example.org/a") && !is_link("magnet:"));
         assert_eq!(Hour::of(22 * 60).to_string(), "22:00");
         assert_eq!(Hour::ALL[23].minutes(), 23 * 60);
     }

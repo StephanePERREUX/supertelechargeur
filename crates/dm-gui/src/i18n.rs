@@ -234,7 +234,7 @@ static ENGLISH: Text = Text {
     language: "Language",
     about_text: "A free, open-source download manager written in Rust.",
 
-    bad_link: "Enter a link starting with http://, https:// or ftp://",
+    bad_link: "Enter a web, FTP or magnet link (http://, https://, ftp://, magnet:)",
     bad_sha256: "A SHA-256 checksum is 64 hexadecimal characters",
     cannot_add: "Cannot add the download",
     cannot_open_folder: "Cannot open the folder",
@@ -341,7 +341,7 @@ static FRENCH: Text = Text {
     language: "Langue",
     about_text: "Un gestionnaire de téléchargements libre et open source, écrit en Rust.",
 
-    bad_link: "Saisissez un lien commençant par http://, https:// ou ftp://",
+    bad_link: "Saisissez un lien web, FTP ou magnet (http://, https://, ftp://, magnet:)",
     bad_sha256: "Une somme SHA-256 comporte 64 caractères hexadécimaux",
     cannot_add: "Impossible d'ajouter le téléchargement",
     cannot_open_folder: "Impossible d'ouvrir le dossier",

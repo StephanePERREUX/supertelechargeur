@@ -621,6 +621,10 @@ impl Entry {
         if let Some(name) = &self.request.file_name {
             return name.clone();
         }
+        if crate::torrent::is_magnet(&self.request.url) {
+            let name = crate::torrent::magnet_name(&self.request.url);
+            return name.unwrap_or_else(|| "magnet".to_owned());
+        }
         let url = self
             .request
             .url
