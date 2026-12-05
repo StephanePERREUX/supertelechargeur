@@ -3,13 +3,22 @@
 //! persistent queue running several downloads at once. Front-ends (CLI, GUI,
 //! browser bridge) only talk to this crate.
 
+mod dash;
 mod engine;
+mod ffmpeg;
 mod filename;
+mod ftp;
 mod hls;
 mod limiter;
 mod manager;
 
-pub use engine::{DownloadOptions, Error, Progress, Result, default_client, download};
+pub use engine::{
+    DownloadOptions, Error, Progress, Result, client_with_proxy, default_client, download,
+    is_ffmpeg_missing,
+};
+pub use ffmpeg::{
+    can_install as can_install_ffmpeg, find as find_ffmpeg, install as install_ffmpeg,
+};
 pub use limiter::RateLimiter;
 pub use manager::{
     APP_NAME, DownloadInfo, Manager, NewDownload, Schedule, Settings, Status, data_dir,

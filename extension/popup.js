@@ -86,5 +86,114 @@ async function loadMedia() {
   }
 }
 
-load();
-loadMedia();
+// ----- Every file linked on the page ----------------------------------------
+
+/** Keeps the links that point at a file rather than at another page. */
+function fileLinks(urls) {
+  const pages = /^(html?|xhtml|php\d?|aspx?|jsp|cgi|do|action)$/i;
+  const found = new Map();
+  for (const raw of urls) {
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    if (!/^(https?|ftp):$/.test(url.protocol)) continue;
+    url.hash = "";
+    let name = url.pathname.split("/").pop();
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // Keep the raw name.
+    }
+    const extension = /\.([a-z0-9]{1,5})$/i.exec(name)?.[1];
+    if (!extension || pages.test(extension)) continue;
+    if (!found.has(url.href)) found.set(url.href, { url: url.href, name });
+  }
+  return [...found.values()];
+}
+
+async function showLinks() {
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  let urls;
+  try {
+    const results = await api.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => Array.from(document.links, (link) => link.href),
+    });
+    urls = results[0].result ?? [];
+  } catch {
+    // Browser pages and extension galleries are off limits.
+    error.textContent = t("linksBlocked");
+    return;
+  }
+  const links = fileLinks(urls);
+  if (links.length === 0) {
+    error.textContent = t("linksNone");
+    return;
+  }
+  error.textContent = "";
+  document.body.style.width = "380px";
+  document.getElementById("showLinks").hidden = true;
+  document.getElementById("links").style.display = "block";
+
+  const list = document.getElementById("linkList");
+  const all = document.getElementById("linksAll");
+  const filter = document.getElementById("linkFilter");
+  const send = document.getElementById("downloadLinks");
+  filter.placeholder = t("linksFilter");
+  const rows = links.map((link) => {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = true;
+    const name = document.createElement("span");
+    name.textContent = link.name;
+    const row = document.createElement("label");
+    row.title = link.url;
+    row.append(box, name);
+    list.append(row);
+    return { link, box, row };
+  });
+  const chosen = () => rows.filter((r) => !r.row.hidden && r.box.checked);
+  const refresh = () => {
+    send.textContent = t("linksDownload", String(chosen().length));
+    send.disabled = chosen().length === 0;
+  };
+  list.addEventListener("change", refresh);
+  all.addEventListener("change", () => {
+    for (const r of rows) r.box.checked = all.checked;
+    refresh();
+  });
+  filter.addEventListener("input", () => {
+    const wanted = filter.value.trim().toLowerCase();
+    for (const r of rows) r.row.hidden = !r.link.name.toLowerCase().includes(wanted);
+    refresh();
+  });
+  send.addEventListener("click", async () => {
+    send.disabled = true;
+    let sent = 0;
+    for (const { link, box } of chosen()) {
+      const reply = await api.runtime.sendMessage({
+        type: "download",
+        url: link.url,
+        referrer: tab.url,
+      });
+      if (!reply?.ok) {
+        error.textContent = t("lastFailed", reply?.error ?? "");
+        break;
+      }
+      box.checked = false;
+      sent++;
+    }
+    refresh();
+    status.textContent = t("linksSent", String(sent));
+  });
+  refresh();
+}
+
+if (typeof document !== "undefined") {
+  document.getElementById("showLinks").addEventListener("click", showLinks);
+  load();
+  loadMedia();
+}

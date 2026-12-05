@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::filename;
-use crate::hls;
 use crate::limiter::RateLimiter;
+use crate::{dash, ftp, hls};
 
 const MAX_CONNECTIONS: usize = 32;
 /// Below this size an extra connection costs more than it saves.
@@ -41,6 +41,10 @@ pub enum Error {
     Cancelled,
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     Checksum { expected: String, actual: String },
+    #[error("ffmpeg is needed for this video, and it is not installed")]
+    FfmpegMissing,
+    #[error("FTP error: {0}")]
+    Ftp(String),
     #[error("this stream cannot be downloaded: {0}")]
     Stream(String),
     #[error("a download task crashed: {0}")]
@@ -123,6 +127,10 @@ impl Progress {
         self.downloaded.fetch_add(bytes, Ordering::Relaxed) + bytes
     }
 
+    pub(crate) fn set_downloaded(&self, bytes: u64) {
+        self.downloaded.store(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_total(&self, total: u64) {
         self.total.store(total, Ordering::Relaxed);
     }
@@ -139,11 +147,25 @@ impl Progress {
 
 /// A client with sane timeouts; a stalled connection errors out and is retried.
 pub fn default_client() -> Result<Client> {
-    Ok(Client::builder()
+    client_with_proxy("")
+}
+
+/// A client that sends everything through `proxy` (`http://host:port`,
+/// `socks5://host:port`); with an empty string, the system's settings apply.
+pub fn client_with_proxy(proxy: &str) -> Result<Client> {
+    let mut builder = Client::builder()
         .user_agent(concat!("dm/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(30))
-        .build()?)
+        .read_timeout(Duration::from_secs(30));
+    if !proxy.trim().is_empty() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy.trim())?);
+    }
+    Ok(builder.build()?)
+}
+
+/// Whether a failed download's message means ffmpeg has to be installed.
+pub fn is_ffmpeg_missing(message: &str) -> bool {
+    message == Error::FfmpegMissing.to_string()
 }
 
 /// Deletes the partial data an unfinished download left next to `target`.
@@ -163,6 +185,10 @@ pub async fn download(
     progress: Arc<Progress>,
     cancel: CancellationToken,
 ) -> Result<PathBuf> {
+    if ftp::is_ftp(&opts.url) {
+        let target = ftp::download(opts, &progress, &cancel).await?;
+        return verified(target, opts).await;
+    }
     // A busy server (429, 5xx) or a network hiccup is worth waiting out here
     // too, not only once the transfer has started.
     let mut failures = 0u32;
@@ -177,12 +203,14 @@ pub async fn download(
             _ = tokio::time::sleep(backoff(failures)) => {}
         }
     };
-    if hls::is_playlist(&opts.url, probe.content_type.as_deref()) {
+    let content_type = probe.content_type.as_deref();
+    if hls::is_playlist(&opts.url, content_type) {
         let target = hls::download(client, opts, &progress, &cancel).await?;
-        if let Some(expected) = &opts.sha256 {
-            verify_sha256(&target, expected).await?;
-        }
-        return Ok(target);
+        return verified(target, opts).await;
+    }
+    if dash::is_manifest(&opts.url, content_type) {
+        let target = dash::download(client, opts, &progress, &cancel).await?;
+        return verified(target, opts).await;
     }
     let name = filename::sanitize(opts.file_name.as_deref().unwrap_or(&probe.name));
     fs::create_dir_all(&opts.dir).await?;
@@ -209,6 +237,11 @@ pub async fn download(
         None => single_stream(client, opts, &target, probe.total, &progress, &cancel).await?,
     }
 
+    verified(target, opts).await
+}
+
+/// Checks the finished file against the expected checksum, if one was given.
+async fn verified(target: PathBuf, opts: &DownloadOptions) -> Result<PathBuf> {
     if let Some(expected) = &opts.sha256 {
         verify_sha256(&target, expected).await?;
     }

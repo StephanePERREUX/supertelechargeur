@@ -195,6 +195,8 @@ enum Dialog {
     Add,
     Options,
     About,
+    /// A video needs ffmpeg: offer to install it.
+    Ffmpeg,
 }
 
 /// What a menu entry or a toolbar button does.
@@ -241,6 +243,9 @@ enum Message {
     ScheduleToggled(bool),
     ScheduleStart(Hour),
     ScheduleStop(Hour),
+    ProxyChanged(String),
+    InstallFfmpeg,
+    FfmpegInstalled(bool),
 }
 
 /// An hour of the day, as offered by the schedule pickers.
@@ -273,6 +278,15 @@ impl std::fmt::Display for Hour {
     }
 }
 
+/// A download that failed for want of ffmpeg.
+fn needs_ffmpeg(item: &DownloadInfo) -> bool {
+    item.status == Status::Failed
+        && item
+            .error
+            .as_deref()
+            .is_some_and(dm_core::is_ffmpeg_missing)
+}
+
 /// Local time of day in minutes since midnight.
 fn local_minute() -> u16 {
     use chrono::Timelike;
@@ -281,7 +295,9 @@ fn local_minute() -> u16 {
 }
 
 fn is_link(text: &str) -> bool {
-    (text.starts_with("http://") || text.starts_with("https://"))
+    ["http://", "https://", "ftp://"]
+        .iter()
+        .any(|scheme| text.starts_with(scheme))
         && !text.contains(char::is_whitespace)
 }
 
@@ -318,6 +334,9 @@ struct App {
     sha256: String,
     user: String,
     password: String,
+    /// The offer to install ffmpeg is made once per session.
+    ffmpeg_offered: bool,
+    installing: bool,
     /// Local time of day at the last refresh, in minutes.
     minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
@@ -347,6 +366,8 @@ impl App {
             sha256: String::new(),
             user: String::new(),
             password: String::new(),
+            ffmpeg_offered: false,
+            installing: false,
             minute: local_minute(),
             limit,
             error: None,
@@ -434,6 +455,30 @@ impl App {
                 self.settings.language = language.code().to_owned();
                 self.manager.set_settings(self.settings.clone());
             }
+            Message::ProxyChanged(proxy) => {
+                self.settings.proxy = proxy.trim().to_owned();
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::InstallFfmpeg => {
+                self.installing = true;
+                self.error = None;
+                let (done, installed) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || done.send(dm_core::install_ffmpeg()));
+                return Task::perform(installed, |outcome| {
+                    Message::FfmpegInstalled(outcome.unwrap_or(false))
+                });
+            }
+            Message::FfmpegInstalled(installed) => {
+                self.installing = false;
+                if installed {
+                    self.dialog = None;
+                    for item in self.items.iter().filter(|item| needs_ffmpeg(item)) {
+                        self.manager.resume(item.id);
+                    }
+                } else {
+                    self.error = Some(t.ffmpeg_failed.into());
+                }
+            }
             Message::ClipboardRead(content) => {
                 // Offer the copied link, as long as nothing was typed yet.
                 let link = content.as_deref().map(str::trim).filter(|c| is_link(c));
@@ -484,6 +529,11 @@ impl App {
             Message::FolderPicked(None) => {}
         }
         self.items = self.manager.list();
+        if !self.ffmpeg_offered && self.dialog.is_none() && self.items.iter().any(needs_ffmpeg) {
+            self.ffmpeg_offered = true;
+            self.error = None;
+            self.dialog = Some(Dialog::Ffmpeg);
+        }
         Task::none()
     }
 
@@ -632,6 +682,7 @@ impl App {
                 Dialog::Add => self.add_dialog(t),
                 Dialog::Options => self.options_dialog(t),
                 Dialog::About => about_dialog(t),
+                Dialog::Ffmpeg => self.ffmpeg_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -924,6 +975,39 @@ impl App {
             .into()
     }
 
+    fn ffmpeg_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let mut content = column![
+            text(t.ffmpeg_title).size(16),
+            text(t.ffmpeg_needed).size(13),
+        ]
+        .spacing(12);
+        let mut buttons = row![space::horizontal()].spacing(8);
+        if dm_core::can_install_ffmpeg() {
+            let label = if self.installing {
+                t.installing
+            } else {
+                t.install
+            };
+            buttons = buttons.push(
+                button(text(label).size(13))
+                    .on_press_maybe((!self.installing).then_some(Message::InstallFfmpeg))
+                    .padding([6, 16]),
+            );
+        } else {
+            content = content.push(text(t.ffmpeg_manual).size(13));
+        }
+        if let Some(error) = &self.error {
+            content = content.push(text(error).size(13).style(text::danger));
+        }
+        buttons = buttons.push(
+            button(text(t.close).size(13))
+                .on_press(Message::CloseDialog)
+                .style(button::secondary)
+                .padding([6, 16]),
+        );
+        content.push(buttons).into()
+    }
+
     fn options_dialog(&self, t: &'static Text) -> Element<'_, Message> {
         let schedule = self.settings.schedule;
         let label = |content: &'static str| text(content).size(13).width(Fill);
@@ -973,6 +1057,15 @@ impl App {
                     .on_input(Message::LimitChanged)
                     .size(13)
                     .width(90),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            row![
+                label(t.proxy),
+                text_input(t.proxy_hint, &self.settings.proxy)
+                    .on_input(Message::ProxyChanged)
+                    .size(13)
+                    .width(230),
             ]
             .spacing(8)
             .align_y(Center),
@@ -1182,7 +1275,8 @@ mod tests {
         assert!(is_link("https://example.org/a.zip"));
         assert!(!is_link("see https://example.org"));
         assert!(!is_link("https://example.org/a b"));
-        assert!(!is_link("ftp://example.org/a"));
+        assert!(is_link("ftp://example.org/a"));
+        assert!(!is_link("file:///etc/passwd"));
         assert_eq!(Hour::of(22 * 60).to_string(), "22:00");
         assert_eq!(Hour::ALL[23].minutes(), 23 * 60);
     }

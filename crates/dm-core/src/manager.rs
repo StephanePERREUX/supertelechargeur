@@ -64,6 +64,9 @@ pub struct Settings {
     /// Dark interface.
     #[serde(default)]
     pub dark: bool,
+    /// Proxy for web downloads; empty to follow the system's settings.
+    #[serde(default)]
+    pub proxy: String,
 }
 
 /// A daily time window, in minutes since midnight. A window whose stop is
@@ -94,6 +97,7 @@ impl Settings {
             language: String::new(),
             schedule: None,
             dark: false,
+            proxy: String::new(),
         }
     }
 }
@@ -185,7 +189,7 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    client: Client,
+    client: Mutex<Client>,
     limiter: Arc<RateLimiter>,
     handle: Handle,
 }
@@ -336,6 +340,9 @@ impl Manager {
         let entries = load_entries(&db, 0)?;
         let seen = entries.last().map_or(0, |entry| entry.id);
 
+        // A proxy that no longer parses must not keep the app from starting.
+        let client =
+            engine::client_with_proxy(&settings.proxy).or_else(|_| engine::default_client())?;
         let manager = Self {
             shared: Arc::new(Shared {
                 limiter: Arc::new(RateLimiter::new(settings.speed_limit)),
@@ -347,7 +354,7 @@ impl Manager {
                     seen,
                     stopped: false,
                 }),
-                client: engine::default_client()?,
+                client: Mutex::new(client),
                 handle,
             }),
         };
@@ -511,6 +518,12 @@ impl Manager {
         {
             let mut inner = self.shared.inner.lock().unwrap();
             self.shared.limiter.set_rate(settings.speed_limit);
+            // Downloads already running keep the connection settings they have.
+            if settings.proxy != inner.settings.proxy
+                && let Ok(client) = engine::client_with_proxy(&settings.proxy)
+            {
+                *self.shared.client.lock().unwrap() = client;
+            }
             let json = serde_json::to_string(&settings).expect("settings serialise");
             report(inner.db.execute(
                 "INSERT INTO settings (key, value) VALUES ('settings', ?1)
@@ -677,7 +690,8 @@ impl Shared {
             inner.persist(&inner.entries[index]);
             let shared = self.clone();
             self.handle.spawn(async move {
-                let result = engine::download(&shared.client, &opts, progress, cancel).await;
+                let client = shared.client.lock().unwrap().clone();
+                let result = engine::download(&client, &opts, progress, cancel).await;
                 shared.finished(id, result);
             });
         }

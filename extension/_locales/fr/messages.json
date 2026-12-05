@@ -43,5 +43,26 @@
   },
   "mediaSent": {
     "message": "Envoyé"
+  },
+  "linksShow": {
+    "message": "Fichiers liés dans cette page…"
+  },
+  "linksNone": {
+    "message": "Aucun lien vers un fichier dans cette page."
+  },
+  "linksFilter": {
+    "message": "Filtre, par ex. .pdf"
+  },
+  "linksAll": {
+    "message": "Tous"
+  },
+  "linksDownload": {
+    "message": "Télécharger la sélection ($1)"
+  },
+  "linksSent": {
+    "message": "$1 envoyé(s) à SuperIDM"
+  },
+  "linksBlocked": {
+    "message": "Cette page ne peut pas être lue."
   }
 }

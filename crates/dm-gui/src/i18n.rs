@@ -137,6 +137,14 @@ pub struct Text {
     pub and: &'static str,
     pub schedule_waiting: &'static str,
     pub dark_theme: &'static str,
+    pub proxy: &'static str,
+    pub proxy_hint: &'static str,
+    pub ffmpeg_title: &'static str,
+    pub ffmpeg_needed: &'static str,
+    pub ffmpeg_manual: &'static str,
+    pub ffmpeg_failed: &'static str,
+    pub install: &'static str,
+    pub installing: &'static str,
 
     /// Bytes, then each power of 1024.
     pub units: [&'static str; 5],
@@ -206,7 +214,7 @@ static ENGLISH: Text = Text {
     language: "Language",
     about_text: "A free, open-source download manager written in Rust.",
 
-    bad_link: "Enter a link starting with http:// or https://",
+    bad_link: "Enter a link starting with http://, https:// or ftp://",
     bad_sha256: "A SHA-256 checksum is 64 hexadecimal characters",
     cannot_add: "Cannot add the download",
     cannot_open_folder: "Cannot open the folder",
@@ -217,6 +225,14 @@ static ENGLISH: Text = Text {
     and: "and",
     schedule_waiting: "Waiting for the scheduled time",
     dark_theme: "Dark theme",
+    proxy: "Proxy",
+    proxy_hint: "system settings",
+    ffmpeg_title: "ffmpeg is needed",
+    ffmpeg_needed: "This video comes as separate sound and picture. Joining them takes ffmpeg, a free program that is not installed on this computer.",
+    ffmpeg_manual: "Install the \"ffmpeg\" package with your system's package manager, then resume the download.",
+    ffmpeg_failed: "ffmpeg could not be installed. Install it yourself, then resume the download.",
+    install: "Install ffmpeg",
+    installing: "Installing…",
 
     units: ["B", "KB", "MB", "GB", "TB"],
 };
@@ -285,7 +301,7 @@ static FRENCH: Text = Text {
     language: "Langue",
     about_text: "Un gestionnaire de téléchargements libre et open source, écrit en Rust.",
 
-    bad_link: "Saisissez un lien commençant par http:// ou https://",
+    bad_link: "Saisissez un lien commençant par http://, https:// ou ftp://",
     bad_sha256: "Une somme SHA-256 comporte 64 caractères hexadécimaux",
     cannot_add: "Impossible d'ajouter le téléchargement",
     cannot_open_folder: "Impossible d'ouvrir le dossier",
@@ -296,6 +312,14 @@ static FRENCH: Text = Text {
     and: "et",
     schedule_waiting: "En attente de l'horaire planifié",
     dark_theme: "Thème sombre",
+    proxy: "Proxy",
+    proxy_hint: "réglages du système",
+    ffmpeg_title: "ffmpeg est nécessaire",
+    ffmpeg_needed: "Le son et l'image de cette vidéo sont fournis séparément. Les réunir demande ffmpeg, un logiciel libre qui n'est pas installé sur cet ordinateur.",
+    ffmpeg_manual: "Installez le paquet « ffmpeg » avec le gestionnaire de paquets de votre système, puis reprenez le téléchargement.",
+    ffmpeg_failed: "ffmpeg n'a pas pu être installé. Installez-le vous-même, puis reprenez le téléchargement.",
+    install: "Installer ffmpeg",
+    installing: "Installation…",
 
     units: ["o", "Ko", "Mo", "Go", "To"],
 };

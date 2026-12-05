@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{self, DownloadOptions, Error, Progress, Result, State};
+use crate::ffmpeg;
 use crate::filename;
 
 /// Segments are small; more connections than this only annoys the server.
@@ -63,36 +64,56 @@ fn join(base: &Url, reference: &str) -> Result<Url> {
         .map_err(|e| unsupported(format!("bad address in the playlist: {e}")))
 }
 
+#[derive(Debug, PartialEq)]
+struct Variant {
+    video: Url,
+    /// The playlist of the sound track, when it is not part of the picture's.
+    audio: Option<Url>,
+}
+
 /// Picks the best variant of a master playlist; `None` if `text` is already a
 /// media playlist.
-fn best_variant(base: &Url, text: &str) -> Result<Option<Url>> {
-    let mut best: Option<(u64, Url)> = None;
-    let mut pending: Option<(u64, bool)> = None;
-    let separate_audio = text.lines().any(|line| {
-        line.strip_prefix("#EXT-X-MEDIA:")
-            .is_some_and(|a| attribute(a, "TYPE") == Some("AUDIO") && attribute(a, "URI").is_some())
-    });
-    for line in text.lines().map(str::trim) {
+fn best_variant(base: &Url, text: &str) -> Result<Option<Variant>> {
+    let lines = || text.lines().map(str::trim);
+    let mut best: Option<(u64, Url, Option<&str>)> = None;
+    let mut pending: Option<(u64, Option<&str>)> = None;
+    for line in lines() {
         if let Some(attributes) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let bandwidth = attribute(attributes, "BANDWIDTH")
                 .and_then(|b| b.parse().ok())
                 .unwrap_or(0);
-            pending = Some((bandwidth, attribute(attributes, "AUDIO").is_some()));
+            pending = Some((bandwidth, attribute(attributes, "AUDIO")));
         } else if !line.is_empty()
             && !line.starts_with('#')
-            && let Some((bandwidth, has_audio_group)) = pending.take()
+            && let Some((bandwidth, group)) = pending.take()
+            && best.as_ref().is_none_or(|(b, ..)| bandwidth > *b)
         {
-            if has_audio_group && separate_audio {
-                return Err(unsupported(
-                    "its sound and picture are separate streams, which is not supported yet",
-                ));
-            }
-            if best.as_ref().is_none_or(|(b, _)| bandwidth > *b) {
-                best = Some((bandwidth, join(base, line)?));
-            }
+            best = Some((bandwidth, join(base, line)?, group));
         }
     }
-    Ok(best.map(|(_, url)| url))
+    let Some((_, video, group)) = best else {
+        return Ok(None);
+    };
+
+    // The variant's audio group, if it has its own playlists: the default
+    // rendition, else the first one.
+    let mut audio = None;
+    for line in lines() {
+        if let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA:")
+            && attribute(attributes, "TYPE") == Some("AUDIO")
+            && group.is_some()
+            && attribute(attributes, "GROUP-ID") == group
+            && let Some(uri) = attribute(attributes, "URI")
+        {
+            let url = join(base, uri)?;
+            if attribute(attributes, "DEFAULT") == Some("YES") {
+                audio = Some(url);
+                break;
+            }
+            audio.get_or_insert(url);
+        }
+    }
+    Ok(Some(Variant { video, audio }))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,15 +211,27 @@ fn decrypt(key: &[u8; 16], iv: &[u8; 16], mut data: Vec<u8>) -> Result<Vec<u8>> 
 // ---------------------------------------------------------------------------
 // Fetching
 
-struct Fetcher {
+pub(crate) struct Fetcher {
     client: Client,
     opts: DownloadOptions,
     stop: CancellationToken,
 }
 
 impl Fetcher {
+    pub(crate) fn new(client: &Client, opts: &DownloadOptions, cancel: &CancellationToken) -> Self {
+        Self {
+            client: client.clone(),
+            opts: opts.clone(),
+            stop: cancel.child_token(),
+        }
+    }
+
+    async fn text(&self, url: &Url) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.get(url).await?).into_owned())
+    }
+
     /// The whole body of `url`, retried like any other request.
-    async fn get(&self, url: &Url) -> Result<Vec<u8>> {
+    pub(crate) async fn get(&self, url: &Url) -> Result<Vec<u8>> {
         let mut failures = 0u32;
         loop {
             match self.get_once(url).await {
@@ -297,35 +330,79 @@ impl Shared {
     }
 }
 
+/// Adds the header segment and the segments of `media` to `jobs`, fetching
+/// the keys not seen yet.
+async fn plan_track(
+    fetcher: &Fetcher,
+    media: Media,
+    keys: &mut HashMap<Url, [u8; 16]>,
+    jobs: &mut Vec<Job>,
+) -> Result<()> {
+    for key in media.segments.iter().filter_map(|s| s.key.as_ref()) {
+        if !keys.contains_key(&key.url) {
+            let bytes: [u8; 16] = fetcher
+                .get(&key.url)
+                .await?
+                .try_into()
+                .map_err(|_| unsupported("its encryption key is not 16 bytes long"))?;
+            keys.insert(key.url.clone(), bytes);
+        }
+    }
+    jobs.extend(media.init.into_iter().map(|url| Job { url, key: None }));
+    jobs.extend(media.segments.into_iter().map(|segment| Job {
+        key: segment.key.map(|key| (keys[&key.url], key.iv)),
+        url: segment.url,
+    }));
+    Ok(())
+}
+
+/// Joins the finished segments `range` into `output`, in order.
+async fn concatenate(shared: &Shared, range: std::ops::Range<usize>, output: &Path) -> Result<()> {
+    let mut file = fs::File::create(output).await?;
+    for index in range {
+        file.write_all(&fs::read(shared.part(index)).await?).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
 pub(crate) async fn download(
     client: &Client,
     opts: &DownloadOptions,
     progress: &Arc<Progress>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
-    let fetcher = Fetcher {
-        client: client.clone(),
-        opts: opts.clone(),
-        stop: cancel.child_token(),
-    };
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let fetcher = Fetcher::new(client, opts, cancel);
     let master_url = Url::parse(&opts.url).map_err(|e| unsupported(e.to_string()))?;
-    let master = text(fetcher.get(&master_url).await?);
-    let (media_url, media_text) = match best_variant(&master_url, &master)? {
+    let master = fetcher.text(&master_url).await?;
+    let (video, audio) = match best_variant(&master_url, &master)? {
         Some(variant) => {
-            let body = text(fetcher.get(&variant).await?);
-            (variant, body)
+            let video = parse_media(&variant.video, &fetcher.text(&variant.video).await?)?;
+            let audio = match variant.audio {
+                Some(url) => {
+                    // Joining the two tracks takes ffmpeg: better to find out
+                    // it is missing now than after downloading everything.
+                    let ffmpeg = ffmpeg::locate().await?;
+                    Some((parse_media(&url, &fetcher.text(&url).await?)?, ffmpeg))
+                }
+                None => None,
+            };
+            (video, audio)
         }
-        None => (master_url.clone(), master),
+        None => (parse_media(&master_url, &master)?, None),
     };
-    let media = parse_media(&media_url, &media_text)?;
 
-    // Fragmented MP4 streams give an .mp4, MPEG-TS ones a .ts.
-    let fragmented = media.init.is_some()
+    // Fragmented MP4 streams give an .mp4, MPEG-TS ones a .ts; joined tracks
+    // are always written as MP4.
+    let fragmented = video.init.is_some()
         || [".m4s", ".mp4"]
             .iter()
-            .any(|ext| media.segments[0].url.path().ends_with(ext));
-    let extension = if fragmented { "mp4" } else { "ts" };
+            .any(|ext| video.segments[0].url.path().ends_with(ext));
+    let extension = if fragmented || audio.is_some() {
+        "mp4"
+    } else {
+        "ts"
+    };
     let stem = match &opts.file_name {
         Some(name) => name.clone(),
         None => filename::from_url(&master_url).unwrap_or_default(),
@@ -340,23 +417,17 @@ pub(crate) async fn download(
     let parts = parts_dir(&target);
     fs::create_dir_all(&parts).await?;
 
-    let mut keys: HashMap<Url, [u8; 16]> = HashMap::new();
-    for key in media.segments.iter().filter_map(|s| s.key.as_ref()) {
-        if !keys.contains_key(&key.url) {
-            let bytes: [u8; 16] = fetcher
-                .get(&key.url)
-                .await?
-                .try_into()
-                .map_err(|_| unsupported("its encryption key is not 16 bytes long"))?;
-            keys.insert(key.url.clone(), bytes);
+    let mut keys = HashMap::new();
+    let mut jobs = Vec::new();
+    plan_track(&fetcher, video, &mut keys, &mut jobs).await?;
+    let picture_jobs = jobs.len();
+    let muxer = match audio {
+        Some((audio, ffmpeg)) => {
+            plan_track(&fetcher, audio, &mut keys, &mut jobs).await?;
+            Some(ffmpeg)
         }
-    }
-    let init = media.init.into_iter().map(|url| Job { url, key: None });
-    let segments = media.segments.into_iter().map(|segment| Job {
-        key: segment.key.map(|key| (keys[&key.url], key.iv)),
-        url: segment.url,
-    });
-    let jobs: Vec<Job> = init.chain(segments).collect();
+        None => None,
+    };
 
     let shared = Arc::new(Shared {
         fetcher,
@@ -382,16 +453,17 @@ pub(crate) async fn download(
     }
 
     let part = engine::part_path(&target);
-    let mut output = fs::File::create(&part).await?;
-    let mut written = 0u64;
-    for index in 0..shared.jobs.len() {
-        let data = fs::read(shared.part(index)).await?;
-        output.write_all(&data).await?;
-        written += data.len() as u64;
+    let all = shared.jobs.len();
+    match muxer {
+        None => concatenate(&shared, 0..all, &part).await?,
+        Some(ffmpeg) => {
+            let (picture, sound) = (parts.join("picture.track"), parts.join("sound.track"));
+            concatenate(&shared, 0..picture_jobs, &picture).await?;
+            concatenate(&shared, picture_jobs..all, &sound).await?;
+            ffmpeg::mux(&ffmpeg, &picture, &sound, &part, cancel).await?;
+        }
     }
-    output.flush().await?;
-    drop(output);
-    progress.set_total(written);
+    progress.set_total(progress.downloaded());
     fs::rename(&part, &target).await?;
     let _ = fs::remove_dir_all(&parts).await;
     let _ = fs::remove_file(engine::state_path(&target)).await;
@@ -439,21 +511,37 @@ mod tests {
             #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nhigh/index.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=1200000\nhttps://other.example/mid.m3u8\n";
         let best = best_variant(&base(), master).unwrap().unwrap();
-        assert_eq!(best.as_str(), "https://cdn.example/video/high/index.m3u8");
+        assert_eq!(
+            best.video.as_str(),
+            "https://cdn.example/video/high/index.m3u8"
+        );
+        assert_eq!(best.audio, None);
 
         let media = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
         assert_eq!(best_variant(&base(), media).unwrap(), None);
     }
 
     #[test]
-    fn separate_audio_is_refused_rather_than_saved_silent() {
+    fn finds_the_sound_track_of_the_chosen_variant() {
         let master = "#EXTM3U\n\
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"audio.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"low\",NAME=\"en\",URI=\"low.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",NAME=\"fr\",URI=\"fr.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"hi\",NAME=\"en\",DEFAULT=YES,URI=\"en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"hi\",NAME=\"en\",URI=\"subs.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"low\"\nsmall.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"hi\"\nbig.m3u8\n";
+        let best = best_variant(&base(), master).unwrap().unwrap();
+        assert_eq!(best.video.as_str(), "https://cdn.example/video/big.m3u8");
+        assert_eq!(
+            best.audio.unwrap().as_str(),
+            "https://cdn.example/video/en.m3u8"
+        );
+
+        // An audio group without playlists means the sound is in the picture's.
+        let muxed = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\"\nvideo.m3u8\n";
-        assert!(matches!(
-            best_variant(&base(), master),
-            Err(Error::Stream(_))
-        ));
+        assert_eq!(best_variant(&base(), muxed).unwrap().unwrap().audio, None);
     }
 
     #[test]

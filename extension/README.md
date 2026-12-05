@@ -51,3 +51,13 @@ Start the video, then open the extension's popup: the streams seen in the tab
 (HLS playlists and plain video files) are listed with a **Download** button.
 Streams protected by DRM, live broadcasts, and streams whose sound and picture
 are separate cannot be saved.
+
+Videos whose sound and picture are separate, and DASH videos, are joined by
+[ffmpeg](https://ffmpeg.org); the app offers to install it the first time one
+is needed.
+
+## Every file of a page
+
+**Files linked on this page…** in the popup lists the links that point at a
+file. Filter them by name, untick what you do not want, and send the rest to
+the app in one go.

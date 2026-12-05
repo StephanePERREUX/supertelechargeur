@@ -5,7 +5,7 @@
   "description": "__MSG_description__",
   "default_locale": "en",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlC1drmk1anfK/p8WXaH5gJYrRFMj9w6ogpHqXUERCj/1Ri87GOeniDCXQhQaOP7kVeBvfA6cPAlxyYJdKAuNq/KdIWkWfAbhqDn9Mcco3NrBmCf0YO95DgOWU0U6SoKoAD+a4kFHsT2pNumOVffl5eaL/2OfLldW587f7IcHifxuiKUlMQ92qFpxiNXpiV7Mig0NpaJsKkoNxh14AL9pbQy4xTDuL0X6wBU3CyKgD1fS3e9n/bUczg7tLxShMN8SckOLLDlcz9usgYMKFUEkANjz/ORznpYPKcm6eUqajU1Bl+Y4KeiMzAH0h8CloKQN7dDp1qgIcqcyEXNvF9iG/QIDAQAB",
-  "permissions": ["nativeMessaging", "downloads", "contextMenus", "cookies", "storage", "webRequest"],
+  "permissions": ["nativeMessaging", "downloads", "contextMenus", "cookies", "storage", "webRequest", "scripting", "activeTab"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js",

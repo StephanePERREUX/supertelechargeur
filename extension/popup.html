@@ -12,6 +12,11 @@
       .hint { opacity: 0.7; }
       h2 { font-size: 13px; margin: 14px 0 6px; }
       .media { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+      #links { display: none; margin-top: 8px; }
+      #linkList { max-height: 220px; overflow-y: auto; margin: 6px 0; }
+      #linkList label { margin: 3px 0; }
+      #linkList span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #linkFilter { flex: 1; min-width: 0; }
       .media span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     </style>
   </head>
@@ -25,6 +30,15 @@
     </label>
     <h2 data-i18n="mediaTitle"></h2>
     <div id="media" class="hint" data-i18n="mediaNone"></div>
+    <p><button id="showLinks" data-i18n="linksShow"></button></p>
+    <div id="links">
+      <label>
+        <input type="checkbox" id="linksAll" checked /> <span data-i18n="linksAll"></span>
+        <input type="text" id="linkFilter" />
+      </label>
+      <div id="linkList"></div>
+      <button id="downloadLinks"></button>
+    </div>
     <div id="status" class="hint" data-i18n="looking"></div>
     <div id="error"></div>
     <script src="popup.js"></script>
