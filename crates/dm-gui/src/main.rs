@@ -1694,9 +1694,10 @@ impl App {
         let failure = self
             .selected_item()
             .filter(|item| matches!(item.status, Status::Failed | Status::Completed))
-            .and_then(|item| item.error.as_deref());
+            .and_then(|item| item.error.as_deref())
+            .map(|error| self.language.error(error));
         let problem = match self.dialog {
-            None => self.error.as_deref().or(failure),
+            None => self.error.clone().or(failure),
             Some(_) => failure,
         };
         let held = self.items.iter().any(|item| {
@@ -1869,7 +1870,8 @@ impl App {
             );
         }
         content
-            .push(buttons.push(space::horizontal()).push(close_button(t)))
+            .push(buttons)
+            .push(row![space::horizontal(), close_button(t)])
             .into()
     }
 

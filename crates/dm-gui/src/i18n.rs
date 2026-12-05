@@ -456,9 +456,96 @@ static FRENCH: Text = Text {
     units: ["o", "Ko", "Mo", "Go", "To"],
 };
 
+/// How the engine words its errors, and the same in French. The engine
+/// reports in English and the queue remembers that text; it is translated
+/// when shown. Each entry is the start of a message: what follows it (a
+/// status code, a system message) is kept as it is.
+const FRENCH_ERRORS: [(&str, &str); 14] = [
+    ("HTTP error: ", "Erreur HTTP : "),
+    ("I/O error: ", "Erreur d'écriture ou de lecture : "),
+    (
+        "unexpected HTTP status ",
+        "Réponse inattendue du serveur : ",
+    ),
+    (
+        "the remote file changed, or the server stopped honouring range requests",
+        "Le fichier distant a changé, ou le serveur ne permet plus la reprise",
+    ),
+    (
+        "the server closed the connection before sending the whole file",
+        "Le serveur a coupé la connexion avant la fin du fichier",
+    ),
+    ("download cancelled", "Téléchargement annulé"),
+    ("checksum mismatch: ", "Empreinte SHA-256 différente : "),
+    (
+        "ffmpeg is needed for this video, and it is not installed",
+        "Cette vidéo demande ffmpeg, qui n'est pas installé",
+    ),
+    (
+        "this site cannot be explored: ",
+        "Ce site ne peut pas être exploré : ",
+    ),
+    ("BitTorrent error: ", "Erreur BitTorrent : "),
+    ("FTP error: ", "Erreur FTP : "),
+    (
+        "this stream cannot be downloaded: ",
+        "Ce flux ne peut pas être téléchargé : ",
+    ),
+    (
+        "a download task crashed: ",
+        "Une tâche de téléchargement a planté : ",
+    ),
+    ("database error: ", "Erreur de la base de données : "),
+];
+
+impl Language {
+    /// An error of the engine, in this language where it is a known one.
+    pub fn error(self, message: &str) -> String {
+        if self == Language::French {
+            for (english, french) in FRENCH_ERRORS {
+                if let Some(rest) = message.strip_prefix(english) {
+                    return format!("{french}{rest}");
+                }
+            }
+        }
+        message.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_errors_are_translated_and_keep_their_details() {
+        let status = "unexpected HTTP status 404 Not Found";
+        assert_eq!(Language::English.error(status), status);
+        assert_eq!(
+            Language::French.error(status),
+            "Réponse inattendue du serveur : 404 Not Found"
+        );
+        assert_eq!(Language::French.error("something new"), "something new");
+        // Every engine error is covered, under its current wording.
+        let cancelled = dm_core::Error::Cancelled.to_string();
+        assert_ne!(Language::French.error(&cancelled), cancelled);
+        let missing = dm_core::Error::FfmpegMissing.to_string();
+        assert_ne!(Language::French.error(&missing), missing);
+        let truncated = dm_core::Error::Truncated.to_string();
+        assert_ne!(Language::French.error(&truncated), truncated);
+        let changed = dm_core::Error::RemoteChanged.to_string();
+        assert_ne!(Language::French.error(&changed), changed);
+        for sample in [
+            dm_core::Error::Ftp("x".into()),
+            dm_core::Error::Torrent("x".into()),
+            dm_core::Error::Stream("x".into()),
+            dm_core::Error::Grab("x".into()),
+        ] {
+            let message = sample.to_string();
+            let translated = Language::French.error(&message);
+            assert_ne!(translated, message);
+            assert!(translated.ends_with('x'));
+        }
+    }
 
     #[test]
     fn codes_and_locales_resolve() {

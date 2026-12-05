@@ -36,6 +36,12 @@ jobs:
           choco install innosetup --no-progress -y
           $version = "${{ github.ref_name }}".TrimStart("v")
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows\supertelechargeur.iss
+          # A portable folder as well, for those who would rather not install.
+          $name = "SuperTelechargeur-$version-windows-x64"
+          New-Item -ItemType Directory -Force "target\installer\$name" | Out-Null
+          Copy-Item target\release\supertelechargeur.exe, target\release\supertelechargeur-host.exe, target\release\dm.exe, LICENSE, README.md "target\installer\$name"
+          Copy-Item -Recurse extension "target\installer\$name\extension"
+          Compress-Archive -Path "target\installer\$name" -DestinationPath "target\installer\$name.zip"
 
       - name: Archive (macOS, Linux)
         if: runner.os != 'Windows'
@@ -52,4 +58,5 @@ jobs:
           draft: true
           files: |
             target/installer/*.exe
+            target/installer/*.zip
             target/installer/*.tar.gz
