@@ -2,21 +2,33 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod i18n;
+mod icons;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dm_core::{APP_NAME, DownloadInfo, Manager, NewDownload, Settings, Status};
 use iced::widget::{
-    button, column, container, pick_list, progress_bar, row, scrollable, space, text, text_input,
+    button, center, column, container, mouse_area, opaque, pick_list, row, rule, scrollable, space,
+    stack, svg, text, text_input,
 };
-use iced::{Center, Element, Fill, Subscription, Task};
+use iced::{Center, Color, Element, Fill, Padding, Subscription, Task, Theme};
 
 use i18n::{Language, Text};
 
 const REFRESH: Duration = Duration::from_millis(500);
 const CONCURRENT_CHOICES: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
 const CONNECTION_CHOICES: [usize; 6] = [1, 2, 4, 8, 16, 32];
+
+// The open menu is drawn over the page, so its position is computed from
+// these rather than measured.
+const MENU_BAR_HEIGHT: f32 = 28.0;
+const MENU_WIDTH: f32 = 270.0;
+
+const SIZE_WIDTH: f32 = 90.0;
+const STATUS_WIDTH: f32 = 110.0;
+const TIME_WIDTH: f32 = 120.0;
+const RATE_WIDTH: f32 = 110.0;
 
 fn main() {
     if let Err(error) = run() {
@@ -35,6 +47,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+
     // Two instances would both run the same queue, so the second one bows
     // out. The browser bridge relies on this: it launches the app blindly.
     let data_dir = dm_core::data_dir();
@@ -57,7 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = iced::application(boot, App::update, App::view)
         .title(APP_NAME)
         .subscription(App::subscription)
-        .window_size((920.0, 620.0))
+        .window_size((1010.0, 690.0))
         .run();
 
     // Save progress before leaving; unfinished downloads restart next launch.
@@ -65,34 +78,179 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(outcome?)
 }
 
-struct App {
-    manager: Manager,
-    items: Vec<DownloadInfo>,
-    settings: Settings,
-    language: Language,
-    url: String,
-    sha256: String,
-    /// Speed limit as typed, in KB/s; empty means unlimited.
-    limit: String,
-    error: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Tasks,
+    File,
+    Downloads,
+    View,
+    Help,
+}
+
+impl Menu {
+    const ALL: [Menu; 5] = [
+        Menu::Tasks,
+        Menu::File,
+        Menu::Downloads,
+        Menu::View,
+        Menu::Help,
+    ];
+
+    /// A width the title is given, generous enough for its text, so that the
+    /// position of each menu is known without measuring anything.
+    fn title_width(self, t: &Text) -> f32 {
+        22.0 + 7.2 * self.title(t).chars().count() as f32
+    }
+
+    fn title(self, t: &Text) -> &'static str {
+        match self {
+            Menu::Tasks => t.menu_tasks,
+            Menu::File => t.menu_file,
+            Menu::Downloads => t.menu_downloads,
+            Menu::View => t.menu_view,
+            Menu::Help => t.menu_help,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Category {
+    All,
+    Compressed,
+    Documents,
+    Music,
+    Programs,
+    Video,
+    Unfinished,
+    Finished,
+}
+
+impl Category {
+    /// In display order, with whether the entry is nested under "All".
+    const TREE: [(Category, bool); 8] = [
+        (Category::All, false),
+        (Category::Compressed, true),
+        (Category::Documents, true),
+        (Category::Music, true),
+        (Category::Programs, true),
+        (Category::Video, true),
+        (Category::Unfinished, false),
+        (Category::Finished, false),
+    ];
+
+    fn label(self, t: &Text) -> &'static str {
+        match self {
+            Category::All => t.cat_all,
+            Category::Compressed => t.cat_compressed,
+            Category::Documents => t.cat_documents,
+            Category::Music => t.cat_music,
+            Category::Programs => t.cat_programs,
+            Category::Video => t.cat_video,
+            Category::Unfinished => t.cat_unfinished,
+            Category::Finished => t.cat_finished,
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Category::Compressed => &["zip", "rar", "7z", "gz", "bz2", "xz", "tar", "tgz", "zst"],
+            Category::Documents => &[
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "txt", "epub",
+            ],
+            Category::Music => &["mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma"],
+            Category::Programs => &["exe", "msi", "dmg", "pkg", "deb", "rpm", "apk", "appimage"],
+            Category::Video => &[
+                "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "mpg", "mpeg",
+            ],
+            Category::All | Category::Unfinished | Category::Finished => &[],
+        }
+    }
+
+    fn contains(self, item: &DownloadInfo) -> bool {
+        match self {
+            Category::All => true,
+            Category::Unfinished => item.status != Status::Completed,
+            Category::Finished => item.status == Status::Completed,
+            by_type => {
+                let extension = Path::new(&item.name)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                extension.is_some_and(|e| by_type.extensions().contains(&e.as_str()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Added,
+    Name,
+    Size,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Add,
+    Options,
+    About,
+}
+
+/// What a menu entry or a toolbar button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    AddUrl,
+    Exit,
+    Resume,
+    Stop,
+    Delete,
+    OpenFolder,
+    ResumeAll,
+    StopAll,
+    DeleteCompleted,
+    Options,
+    ToggleCategories,
+    Sort(Sort),
+    About,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    /// Open that menu, or close it if it is the open one.
+    ToggleMenu(Menu),
+    CloseMenu,
+    Do(Action),
+    Select(i64),
+    Filter(Category),
     UrlChanged(String),
     Sha256Changed(String),
-    Add,
-    Pause(i64),
-    Resume(i64),
-    Remove(i64),
-    ShowFolder(i64),
+    SubmitAdd,
+    CloseDialog,
     MaxConcurrent(usize),
     Connections(usize),
     LimitChanged(String),
     LanguagePicked(Language),
     Browse,
     FolderPicked(Option<PathBuf>),
+}
+
+struct App {
+    manager: Manager,
+    items: Vec<DownloadInfo>,
+    settings: Settings,
+    language: Language,
+    selected: Option<i64>,
+    category: Category,
+    sort: Sort,
+    show_categories: bool,
+    menu: Option<Menu>,
+    dialog: Option<Dialog>,
+    url: String,
+    sha256: String,
+    /// Speed limit as typed, in KB/s; empty means unlimited.
+    limit: String,
+    error: Option<String>,
 }
 
 impl App {
@@ -107,6 +265,12 @@ impl App {
             language: Language::resolve(&settings.language),
             manager,
             settings,
+            selected: None,
+            category: Category::All,
+            sort: Sort::Added,
+            show_categories: true,
+            menu: None,
+            dialog: None,
             url: String::new(),
             sha256: String::new(),
             limit,
@@ -118,23 +282,50 @@ impl App {
         iced::time::every(REFRESH).map(|_| Message::Tick)
     }
 
+    fn selected_item(&self) -> Option<&DownloadInfo> {
+        self.items
+            .iter()
+            .find(|item| Some(item.id) == self.selected)
+    }
+
+    /// Whether `action` can do anything right now; the rest is greyed out.
+    fn is_enabled(&self, action: Action) -> bool {
+        let selected = self.selected_item().map(|item| item.status);
+        let any = |wanted: &[Status]| self.items.iter().any(|item| wanted.contains(&item.status));
+        match action {
+            Action::Resume => matches!(selected, Some(Status::Paused | Status::Failed)),
+            Action::Stop => matches!(selected, Some(Status::Running | Status::Queued)),
+            Action::Delete | Action::OpenFolder => selected.is_some(),
+            Action::ResumeAll => any(&[Status::Paused, Status::Failed]),
+            Action::StopAll => any(&[Status::Running, Status::Queued]),
+            Action::DeleteCompleted => any(&[Status::Completed]),
+            _ => true,
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         let t = self.language.text();
         match message {
             // Downloads sent by the browser extension arrive through the database.
             Message::Tick => self.manager.poll_external(),
+            Message::ToggleMenu(menu) => {
+                self.menu = (self.menu != Some(menu)).then_some(menu);
+            }
+            Message::CloseMenu => self.menu = None,
+            Message::Do(action) => {
+                self.menu = None;
+                if let Some(task) = self.perform(action) {
+                    return task;
+                }
+            }
+            Message::Select(id) => self.selected = Some(id),
+            Message::Filter(category) => self.category = category,
             Message::UrlChanged(url) => self.url = url,
             Message::Sha256Changed(sha256) => self.sha256 = sha256,
-            Message::Add => self.add(),
-            Message::Pause(id) => self.manager.pause(id),
-            Message::Resume(id) => self.manager.resume(id),
-            Message::Remove(id) => self.manager.remove(id),
-            Message::ShowFolder(id) => {
-                if let Some(item) = self.items.iter().find(|item| item.id == id) {
-                    self.error = open::that(&item.dir)
-                        .err()
-                        .map(|e| format!("{}: {e}", t.cannot_open_folder));
-                }
+            Message::SubmitAdd => self.add(),
+            Message::CloseDialog => {
+                self.dialog = None;
+                self.error = None;
             }
             Message::MaxConcurrent(count) => {
                 self.settings.max_concurrent = count;
@@ -153,7 +344,6 @@ impl App {
             }
             Message::LanguagePicked(language) => {
                 self.language = language;
-                self.error = None;
                 self.settings.language = language.code().to_owned();
                 self.manager.set_settings(self.settings.clone());
             }
@@ -173,6 +363,58 @@ impl App {
         }
         self.items = self.manager.list();
         Task::none()
+    }
+
+    fn perform(&mut self, action: Action) -> Option<Task<Message>> {
+        if !self.is_enabled(action) {
+            return None;
+        }
+        let with_status = |items: &[DownloadInfo], wanted: &[Status]| -> Vec<i64> {
+            items
+                .iter()
+                .filter(|item| wanted.contains(&item.status))
+                .map(|item| item.id)
+                .collect()
+        };
+        match action {
+            Action::AddUrl => {
+                self.error = None;
+                self.dialog = Some(Dialog::Add);
+            }
+            Action::Options => self.dialog = Some(Dialog::Options),
+            Action::About => self.dialog = Some(Dialog::About),
+            Action::Exit => return Some(iced::exit()),
+            Action::Resume => self.manager.resume(self.selected?),
+            Action::Stop => self.manager.pause(self.selected?),
+            Action::Delete => {
+                self.manager.remove(self.selected.take()?);
+            }
+            Action::OpenFolder => {
+                let t = self.language.text();
+                self.error = open::that(&self.selected_item()?.dir)
+                    .err()
+                    .map(|e| format!("{}: {e}", t.cannot_open_folder));
+            }
+            Action::ResumeAll => {
+                for id in with_status(&self.items, &[Status::Paused, Status::Failed]) {
+                    self.manager.resume(id);
+                }
+            }
+            Action::StopAll => {
+                for id in with_status(&self.items, &[Status::Running, Status::Queued]) {
+                    self.manager.pause(id);
+                }
+            }
+            Action::DeleteCompleted => {
+                // Only the list entries go; the downloaded files stay on disk.
+                for id in with_status(&self.items, &[Status::Completed]) {
+                    self.manager.remove(id);
+                }
+            }
+            Action::ToggleCategories => self.show_categories = !self.show_categories,
+            Action::Sort(sort) => self.sort = sort,
+        }
+        None
     }
 
     fn add(&mut self) {
@@ -196,70 +438,375 @@ impl App {
             ..NewDownload::default()
         };
         match self.manager.add(request) {
-            Ok(_) => {
+            Ok(id) => {
                 self.url.clear();
                 self.sha256.clear();
                 self.error = None;
+                self.dialog = None;
+                self.selected = Some(id);
             }
             Err(error) => self.error = Some(format!("{}: {error}", t.cannot_add)),
         }
     }
 
+    /// The downloads of the current category, in the chosen order.
+    fn visible(&self) -> Vec<&DownloadInfo> {
+        let mut items: Vec<&DownloadInfo> = self
+            .items
+            .iter()
+            .filter(|item| self.category.contains(item))
+            .collect();
+        match self.sort {
+            Sort::Added => {}
+            Sort::Name => items.sort_by_key(|item| item.name.to_lowercase()),
+            Sort::Size => items.sort_by_key(|item| std::cmp::Reverse(item.total)),
+            Sort::Status => items.sort_by_key(|item| match item.status {
+                Status::Running => 0,
+                Status::Queued => 1,
+                Status::Paused => 2,
+                Status::Failed => 3,
+                Status::Completed => 4,
+            }),
+        }
+        items
+    }
+
+    // ----- view ------------------------------------------------------------
+
     fn view(&self) -> Element<'_, Message> {
         let t = self.language.text();
-        let label = |content: &'static str| text(content).size(13);
+        let mut body = row![].height(Fill);
+        if self.show_categories {
+            body = body.push(self.category_panel(t)).push(rule::vertical(1));
+        }
+        body = body.push(self.table(t));
 
-        let add_bar = row![
-            text_input(t.link_placeholder, &self.url)
+        let page = column![
+            self.menu_bar(t),
+            rule::horizontal(1),
+            self.toolbar(t),
+            rule::horizontal(1),
+            body,
+            rule::horizontal(1),
+            self.status_bar(t),
+        ];
+
+        let mut layers = stack![page];
+        if let Some(menu) = self.menu {
+            layers = layers.push(self.menu_overlay(menu, t));
+        }
+        if let Some(dialog) = self.dialog {
+            let content = match dialog {
+                Dialog::Add => self.add_dialog(t),
+                Dialog::Options => self.options_dialog(t),
+                Dialog::About => about_dialog(t),
+            };
+            layers = layers.push(modal(content));
+        }
+        layers.into()
+    }
+
+    fn menu_bar(&self, t: &'static Text) -> Element<'_, Message> {
+        let titles = Menu::ALL.into_iter().map(|menu| {
+            button(text(menu.title(t)).size(13))
+                .on_press(Message::ToggleMenu(menu))
+                .style(flat_button(self.menu == Some(menu)))
+                .padding([4, 10])
+                .width(menu.title_width(t))
+                .into()
+        });
+        container(row(titles))
+            .height(MENU_BAR_HEIGHT)
+            .width(Fill)
+            .style(bar_style)
+            .into()
+    }
+
+    fn menu_entries(&self, menu: Menu, t: &'static Text) -> Vec<Option<(String, Action)>> {
+        let entry = |label: &str, action| Some((label.to_owned(), action));
+        // The current choice of a group is marked with a bullet.
+        let choice = |label: &str, current: bool, action| {
+            let mark = if current { "•  " } else { "    " };
+            Some((format!("{mark}{label}"), action))
+        };
+        match menu {
+            Menu::Tasks => vec![
+                entry(t.new_download, Action::AddUrl),
+                None,
+                entry(t.exit, Action::Exit),
+            ],
+            Menu::File => vec![
+                entry(t.stop, Action::Stop),
+                entry(t.delete, Action::Delete),
+                entry(t.resume, Action::Resume),
+                None,
+                entry(t.open_folder, Action::OpenFolder),
+            ],
+            Menu::Downloads => vec![
+                entry(t.resume_all, Action::ResumeAll),
+                entry(t.stop_all, Action::StopAll),
+                None,
+                entry(t.delete_completed, Action::DeleteCompleted),
+                None,
+                entry(t.options, Action::Options),
+            ],
+            Menu::View => {
+                let toggle = if self.show_categories {
+                    t.hide_categories
+                } else {
+                    t.show_categories
+                };
+                let sort = |label, sort| choice(label, self.sort == sort, Action::Sort(sort));
+                vec![
+                    entry(toggle, Action::ToggleCategories),
+                    None,
+                    sort(t.sort_added, Sort::Added),
+                    sort(t.sort_name, Sort::Name),
+                    sort(t.sort_size, Sort::Size),
+                    sort(t.sort_status, Sort::Status),
+                ]
+            }
+            Menu::Help => vec![entry(t.about, Action::About)],
+        }
+    }
+
+    fn menu_overlay(&self, menu: Menu, t: &'static Text) -> Element<'_, Message> {
+        let entries = self
+            .menu_entries(menu, t)
+            .into_iter()
+            .map(|entry| match entry {
+                None => container(rule::horizontal(1)).padding([4, 0]).into(),
+                Some((label, action)) => button(text(label).size(13))
+                    .on_press_maybe(self.is_enabled(action).then_some(Message::Do(action)))
+                    .style(flat_button(false))
+                    .padding([5, 12])
+                    .width(Fill)
+                    .into(),
+            });
+        let panel = container(column(entries))
+            .width(MENU_WIDTH)
+            .padding(4)
+            .style(panel_style);
+        let left = Menu::ALL
+            .into_iter()
+            .take_while(|before| *before != menu)
+            .map(|before| before.title_width(t))
+            .sum();
+        let offset = Padding {
+            top: MENU_BAR_HEIGHT,
+            left,
+            ..Padding::ZERO
+        };
+        // A click anywhere else closes the menu.
+        mouse_area(container(panel).padding(offset).width(Fill).height(Fill))
+            .on_press(Message::CloseMenu)
+            .into()
+    }
+
+    fn toolbar(&self, t: &'static Text) -> Element<'_, Message> {
+        let tool = |icon: svg::Handle, label: &'static str, action: Action| {
+            let enabled = self.is_enabled(action);
+            let icon = svg(icon)
+                .width(30)
+                .height(30)
+                .opacity(if enabled { 1.0_f32 } else { 0.3 });
+            button(
+                column![icon, text(label).size(12)]
+                    .spacing(4)
+                    .align_x(Center),
+            )
+            .on_press_maybe(enabled.then_some(Message::Do(action)))
+            .style(flat_button(false))
+            .padding([6, 12])
+        };
+        container(
+            row![
+                tool(icons::add(), t.add_url, Action::AddUrl),
+                tool(icons::resume(), t.resume, Action::Resume),
+                tool(icons::stop(), t.stop, Action::Stop),
+                tool(icons::stop_all(), t.stop_all, Action::StopAll),
+                tool(icons::delete(), t.delete, Action::Delete),
+                tool(
+                    icons::delete_completed(),
+                    t.delete_completed_short,
+                    Action::DeleteCompleted
+                ),
+                tool(icons::options(), t.options, Action::Options),
+            ]
+            .spacing(2),
+        )
+        .padding([4, 6])
+        .width(Fill)
+        .style(bar_style)
+        .into()
+    }
+
+    fn category_panel(&self, t: &'static Text) -> Element<'_, Message> {
+        let entries = Category::TREE.into_iter().map(|(category, nested)| {
+            let indent = if nested { 26.0 } else { 8.0 };
+            button(text(category.label(t)).size(13))
+                .on_press(Message::Filter(category))
+                .style(flat_button(self.category == category))
+                .padding(Padding {
+                    left: indent,
+                    ..Padding::from([3, 8])
+                })
+                .width(Fill)
+                .into()
+        });
+        column![
+            container(text(t.categories).size(13)).padding([6, 8]),
+            column(entries),
+        ]
+        .width(230)
+        .into()
+    }
+
+    fn table(&self, t: &'static Text) -> Element<'_, Message> {
+        let header = container(table_row(
+            t.col_name.to_owned(),
+            [
+                t.col_size.to_owned(),
+                t.col_status.to_owned(),
+                t.col_time_left.to_owned(),
+                t.col_rate.to_owned(),
+            ],
+        ))
+        .padding([5, 8])
+        .style(bar_style);
+
+        let items = self.visible();
+        let rows: Element<'_, Message> = if items.is_empty() {
+            center(text(t.empty).size(13).style(text::secondary)).into()
+        } else {
+            let rows = items.into_iter().map(|item| {
+                let cells = [
+                    item.total
+                        .map(|total| format_bytes(total, &t.units))
+                        .unwrap_or_default(),
+                    status_cell(item, t),
+                    time_left_cell(item),
+                    rate_cell(item, t),
+                ];
+                button(table_row(item.name.clone(), cells))
+                    .on_press(Message::Select(item.id))
+                    .style(flat_button(self.selected == Some(item.id)))
+                    .padding([4, 8])
+                    .width(Fill)
+                    .into()
+            });
+            scrollable(column(rows)).height(Fill).into()
+        };
+        column![header, rule::horizontal(1), rows]
+            .width(Fill)
+            .into()
+    }
+
+    fn status_bar(&self, t: &'static Text) -> Element<'_, Message> {
+        // An error from the last command wins; otherwise the reason the
+        // selected download failed; otherwise a summary.
+        let failure = self
+            .selected_item()
+            .filter(|item| item.status == Status::Failed)
+            .and_then(|item| item.error.as_deref());
+        let problem = match self.dialog {
+            None => self.error.as_deref().or(failure),
+            Some(_) => failure,
+        };
+        let left = match problem {
+            Some(problem) => text(problem).size(12).style(text::danger),
+            None => text(format!("{} {}", self.items.len(), t.downloads)).size(12),
+        };
+        let speed: u64 = self.items.iter().map(|item| item.speed).sum();
+        let right = if speed > 0 {
+            format!("{}/s", format_bytes(speed, &t.units))
+        } else {
+            String::new()
+        };
+        container(row![left, space::horizontal(), text(right).size(12)])
+            .padding([4, 10])
+            .width(Fill)
+            .style(bar_style)
+            .into()
+    }
+
+    fn add_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let mut content = column![
+            text(t.new_download.trim_end_matches('…')).size(16),
+            text(t.address).size(13),
+            text_input("https://", &self.url)
                 .on_input(Message::UrlChanged)
-                .on_submit(Message::Add)
-                .padding(10),
-            text_input(t.sha256_placeholder, &self.sha256)
+                .on_submit(Message::SubmitAdd)
+                .padding(8),
+            text(t.sha256).size(13),
+            text_input("", &self.sha256)
                 .on_input(Message::Sha256Changed)
-                .on_submit(Message::Add)
-                .padding(10)
-                .width(190),
-            button(t.download).on_press(Message::Add).padding([10, 18]),
+                .on_submit(Message::SubmitAdd)
+                .padding(8),
         ]
         .spacing(8);
+        if let Some(error) = &self.error {
+            content = content.push(text(error).size(13).style(text::danger));
+        }
+        content
+            .push(
+                row![
+                    space::horizontal(),
+                    button(text(t.cancel).size(13))
+                        .on_press(Message::CloseDialog)
+                        .style(button::secondary)
+                        .padding([6, 16]),
+                    button(text(t.ok).size(13))
+                        .on_press(Message::SubmitAdd)
+                        .padding([6, 22]),
+                ]
+                .spacing(8),
+            )
+            .into()
+    }
 
-        let folder = row![
-            label(t.save_to),
-            text(self.settings.download_dir.display().to_string())
-                .size(13)
-                .width(Fill),
-            button(label(t.change))
-                .on_press(Message::Browse)
-                .style(button::secondary)
-                .padding([4, 10]),
-        ]
-        .spacing(8)
-        .align_y(Center);
-
-        // Wraps onto a second line when a language makes the labels longer.
-        let options = row![
+    fn options_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let label = |content: &'static str| text(content).size(13).width(Fill);
+        let line = |name: &'static str, control: Element<'static, Message>| {
+            row![label(name), control].spacing(8).align_y(Center)
+        };
+        column![
+            text(t.options).size(16),
+            text(t.save_to).size(13),
             row![
-                label(t.at_once),
+                text(self.settings.download_dir.display().to_string())
+                    .size(13)
+                    // A path has no spaces to wrap at.
+                    .wrapping(text::Wrapping::Glyph)
+                    .width(Fill),
+                button(text(t.change).size(13))
+                    .on_press(Message::Browse)
+                    .style(button::secondary)
+                    .padding([4, 10]),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            rule::horizontal(1),
+            line(
+                t.at_once,
                 pick_list(
                     CONCURRENT_CHOICES,
                     Some(self.settings.max_concurrent),
                     Message::MaxConcurrent
                 )
-                .text_size(13),
-            ]
-            .spacing(8)
-            .align_y(Center),
-            row![
-                label(t.connections),
+                .text_size(13)
+                .into()
+            ),
+            line(
+                t.connections,
                 pick_list(
                     CONNECTION_CHOICES,
                     Some(self.settings.connections),
                     Message::Connections
                 )
-                .text_size(13),
-            ]
-            .spacing(8)
-            .align_y(Center),
+                .text_size(13)
+                .into()
+            ),
             row![
                 label(t.speed_limit),
                 text_input(t.no_limit, &self.limit)
@@ -269,107 +816,84 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
-            row![
-                label(t.language),
+            line(
+                t.language,
                 pick_list(Language::ALL, Some(self.language), Message::LanguagePicked)
-                    .text_size(13),
-            ]
-            .spacing(8)
-            .align_y(Center),
+                    .text_size(13)
+                    .into()
+            ),
+            row![space::horizontal(), close_button(t)],
         ]
-        .spacing(24)
-        .wrap();
-
-        let list: Element<'_, Message> = if self.items.is_empty() {
-            container(text(t.empty).style(text::secondary))
-                .center(Fill)
-                .into()
-        } else {
-            scrollable(column(self.items.iter().map(|item| item_view(item, t))).spacing(8))
-                .height(Fill)
-                .into()
-        };
-
-        let mut page = column![add_bar, folder, options].spacing(12).padding(16);
-        if let Some(error) = &self.error {
-            page = page.push(text(error).style(text::danger).size(13));
-        }
-        page.push(list).into()
+        .spacing(12)
+        .into()
     }
 }
 
-fn item_view<'a>(item: &'a DownloadInfo, t: &'static Text) -> Element<'a, Message> {
-    let id = item.id;
-    let small = |label: &'static str, message: Message| {
-        button(text(label).size(13))
-            .on_press(message)
-            .style(button::secondary)
-            .padding([4, 10])
-    };
-    let (status, action) = match item.status {
-        Status::Queued => (t.waiting, small(t.pause, Message::Pause(id))),
-        Status::Running => (t.downloading, small(t.pause, Message::Pause(id))),
-        Status::Paused => (t.paused, small(t.resume, Message::Resume(id))),
-        Status::Failed => (t.failed, small(t.retry, Message::Resume(id))),
-        Status::Completed => (t.done, small(t.show_folder, Message::ShowFolder(id))),
-    };
-    let fraction = match (item.status, item.total) {
-        (Status::Completed, _) => 1.0,
-        (_, Some(total)) if total > 0 => item.downloaded as f32 / total as f32,
-        _ => 0.0,
-    };
-    let bar_style = match item.status {
-        Status::Completed => progress_bar::success,
-        Status::Failed => progress_bar::danger,
-        Status::Paused | Status::Queued => progress_bar::secondary,
-        Status::Running => progress_bar::primary,
-    };
-    let detail = text(detail_line(item, t))
-        .size(12)
-        .style(match item.status {
-            Status::Failed => text::danger,
-            _ => text::secondary,
-        });
-
-    container(
-        column![
-            row![
-                text(&item.name).size(15),
-                space::horizontal(),
-                text(status).size(13).style(text::secondary),
-                action,
-                small(t.remove, Message::Remove(id)),
-            ]
-            .spacing(8)
-            .align_y(Center),
-            progress_bar(0.0..=1.0, fraction).girth(6).style(bar_style),
-            detail,
-        ]
-        .spacing(6),
-    )
-    .padding(12)
-    .style(container::bordered_box)
+fn about_dialog(t: &'static Text) -> Element<'static, Message> {
+    column![
+        text(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))).size(16),
+        text(t.about_text).size(13),
+        row![space::horizontal(), close_button(t)],
+    ]
+    .spacing(12)
     .into()
 }
 
-fn detail_line(item: &DownloadInfo, t: &Text) -> String {
-    if let (Status::Failed, Some(error)) = (item.status, &item.error) {
-        return error.clone();
-    }
-    let size = |bytes| format_bytes(bytes, &t.units);
-    let mut line = match item.total {
-        Some(total) if item.status == Status::Completed => size(total),
-        Some(total) => format!("{} {} {}", size(item.downloaded), t.of, size(total)),
-        None => size(item.downloaded),
-    };
-    if item.status == Status::Running && item.speed > 0 {
-        line += &format!(" · {}/s", size(item.speed));
-        if let Some(total) = item.total {
-            let seconds = total.saturating_sub(item.downloaded) / item.speed;
-            line += &format!(" · {} {}", format_duration(seconds), t.left);
+fn close_button(t: &'static Text) -> Element<'static, Message> {
+    button(text(t.close).size(13))
+        .on_press(Message::CloseDialog)
+        .padding([6, 16])
+        .into()
+}
+
+/// Centres `content` over a dimmed page that no longer receives clicks.
+fn modal<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    let dialog = container(content).width(480).padding(20).style(panel_style);
+    let dim = |_: &Theme| container::background(Color::from_rgba(0.0, 0.0, 0.0, 0.4));
+    opaque(mouse_area(center(opaque(dialog)).style(dim)).on_press(Message::CloseDialog))
+}
+
+/// One line of the table, header included, so the columns always line up.
+fn table_row<'a>(name: String, cells: [String; 4]) -> Element<'a, Message> {
+    let widths = [SIZE_WIDTH, STATUS_WIDTH, TIME_WIDTH, RATE_WIDTH];
+    let name = container(text(name).size(13).wrapping(text::Wrapping::None))
+        .width(Fill)
+        .clip(true);
+    let cells = cells
+        .into_iter()
+        .zip(widths)
+        .map(|(cell, width)| text(cell).size(13).width(width).into());
+    row![name].extend(cells).spacing(8).into()
+}
+
+fn status_cell(item: &DownloadInfo, t: &Text) -> String {
+    match (item.status, item.total) {
+        (Status::Completed, _) => t.done.to_owned(),
+        (Status::Failed, _) => t.failed.to_owned(),
+        (Status::Queued, _) => t.waiting.to_owned(),
+        (Status::Paused, _) => t.paused.to_owned(),
+        (Status::Running, Some(total)) if total > 0 => {
+            format!("{:.1} %", item.downloaded as f64 * 100.0 / total as f64)
         }
+        (Status::Running, _) => format_bytes(item.downloaded, &t.units),
     }
-    line
+}
+
+fn time_left_cell(item: &DownloadInfo) -> String {
+    match item.total {
+        Some(total) if item.status == Status::Running && item.speed > 0 => {
+            format_duration(total.saturating_sub(item.downloaded) / item.speed)
+        }
+        _ => String::new(),
+    }
+}
+
+fn rate_cell(item: &DownloadInfo, t: &Text) -> String {
+    if item.status == Status::Running && item.speed > 0 {
+        format!("{}/s", format_bytes(item.speed, &t.units))
+    } else {
+        String::new()
+    }
 }
 
 fn format_bytes(bytes: u64, units: &[&str; 5]) -> String {
@@ -393,9 +917,70 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+// ----- styles ----------------------------------------------------------------
+
+/// Menu titles, menu entries, toolbar buttons, categories and table rows: no
+/// frame, a tint under the pointer, the accent colour when `active`.
+fn flat_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let palette = theme.extended_palette();
+        let (background, text_color) = match status {
+            _ if active => (Some(palette.primary.weak.color), palette.primary.weak.text),
+            button::Status::Hovered | button::Status::Pressed => (
+                Some(palette.background.weak.color),
+                palette.background.weak.text,
+            ),
+            button::Status::Disabled => (None, palette.background.strong.color),
+            button::Status::Active => (None, palette.background.base.text),
+        };
+        button::Style {
+            background: background.map(Into::into),
+            text_color,
+            ..button::Style::default()
+        }
+    }
+}
+
+fn bar_style(theme: &Theme) -> container::Style {
+    container::background(theme.extended_palette().background.weakest.color)
+}
+
+fn panel_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.base.color.into()),
+        border: iced::Border {
+            color: palette.background.strong.color,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 12.0,
+        },
+        ..container::Style::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(name: &str, status: Status) -> DownloadInfo {
+        DownloadInfo {
+            id: 1,
+            url: String::new(),
+            name: name.to_owned(),
+            dir: PathBuf::new(),
+            status,
+            downloaded: 1024 * 1024,
+            total: Some(11 * 1024 * 1024),
+            speed: 1024 * 1024,
+            error: None,
+            path: None,
+        }
+    }
 
     #[test]
     fn formats_sizes_and_durations() {
@@ -412,26 +997,37 @@ mod tests {
     }
 
     #[test]
-    fn detail_line_follows_the_language() {
-        let item = DownloadInfo {
-            id: 1,
-            url: String::new(),
-            name: String::new(),
-            dir: PathBuf::new(),
-            status: Status::Running,
-            downloaded: 1024 * 1024,
-            total: Some(11 * 1024 * 1024),
-            speed: 1024 * 1024,
-            error: None,
-            path: None,
-        };
+    fn table_cells_describe_the_download() {
+        let french = Language::French.text();
+        let running = item("a.zip", Status::Running);
+        assert_eq!(status_cell(&running, french), "9.1 %");
+        assert_eq!(time_left_cell(&running), "10 s");
+        assert_eq!(rate_cell(&running, french), "1.0 Mo/s");
+
+        let paused = item("a.zip", Status::Paused);
+        assert_eq!(status_cell(&paused, french), "En pause");
+        assert_eq!(time_left_cell(&paused), "");
+        assert_eq!(rate_cell(&paused, french), "");
         assert_eq!(
-            detail_line(&item, Language::English.text()),
-            "1.0 MB of 11.0 MB · 1.0 MB/s · 10 s left"
+            status_cell(&item("a.zip", Status::Completed), french),
+            "Terminé"
         );
-        assert_eq!(
-            detail_line(&item, Language::French.text()),
-            "1.0 Mo sur 11.0 Mo · 1.0 Mo/s · 10 s restantes"
-        );
+    }
+
+    #[test]
+    fn categories_sort_downloads_by_type_and_state() {
+        let archive = item("Backup.ZIP", Status::Completed);
+        let video = item("film.mkv", Status::Paused);
+        let unknown = item("data", Status::Running);
+
+        assert!(Category::Compressed.contains(&archive));
+        assert!(!Category::Video.contains(&archive));
+        assert!(Category::Video.contains(&video));
+        for category in [Category::Compressed, Category::Documents, Category::Video] {
+            assert!(!category.contains(&unknown));
+        }
+        assert!(Category::All.contains(&unknown));
+        assert!(Category::Finished.contains(&archive) && !Category::Unfinished.contains(&archive));
+        assert!(Category::Unfinished.contains(&video) && !Category::Finished.contains(&video));
     }
 }
