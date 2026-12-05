@@ -2637,4 +2637,206 @@ mod tests {
         assert!(Category::Finished.contains(&archive) && !Category::Unfinished.contains(&archive));
         assert!(Category::Unfinished.contains(&video) && !Category::Finished.contains(&video));
     }
+
+    /// The app over a queue of its own, driven by simulated clicks and keys.
+    /// Nothing is ever downloaded: the main queue's hours are an empty window.
+    struct Session {
+        app: App,
+        _runtime: tokio::runtime::Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    type Simulated<'a> = iced_test::Simulator<'a, Message, Theme, iced::Renderer>;
+
+    impl Session {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = Settings::with_dir(dir.path().join("saved"));
+            settings.language = "en".to_owned();
+            settings.schedule = Some(dm_core::Schedule { start: 0, stop: 0 });
+            let manager = Manager::open(
+                &dir.path().join("queue.db"),
+                runtime.handle().clone(),
+                settings,
+            )
+            .unwrap();
+            Self {
+                app: App::new(manager),
+                _runtime: runtime,
+                _dir: dir,
+            }
+        }
+
+        /// Lets `act` use the window as it is now, then delivers what that
+        /// produced, as the real event loop would.
+        fn drive(&mut self, act: impl FnOnce(&mut Simulated<'_>)) {
+            let mut window = iced_test::simulator(self.app.view());
+            act(&mut window);
+            let messages: Vec<Message> = window.into_messages().collect();
+            for message in messages {
+                let _ = self.app.update(message);
+            }
+            let _ = self.app.update(Message::Tick);
+        }
+
+        fn click(&mut self, label: &str) {
+            self.drive(|window| {
+                if let Err(error) = window.click(label) {
+                    panic!("cannot click {label:?}: {error}");
+                }
+            });
+        }
+
+        /// Types into the `nth` text field on screen, counted from 0.
+        fn write(&mut self, nth: usize, typed: &str) {
+            use iced_test::selector::{Candidate, Target};
+            for letter in typed.chars() {
+                self.drive(|window| {
+                    let mut seen = 0;
+                    let field = move |candidate: Candidate<'_>| {
+                        let is_field = matches!(candidate, Candidate::TextInput { .. });
+                        seen += usize::from(is_field);
+                        (is_field && seen == nth + 1).then(|| Target::from(candidate))
+                    };
+                    window.click(field).expect("no such text field");
+                    window.tap_key(iced::keyboard::key::Named::End);
+                    window.typewrite(&letter.to_string());
+                });
+            }
+        }
+
+        fn shows(&self, label: &str) -> bool {
+            iced_test::simulator(self.app.view()).find(label).is_ok()
+        }
+
+        fn list(&self) -> Vec<DownloadInfo> {
+            self.app.manager.list()
+        }
+    }
+
+    #[test]
+    fn a_download_is_added_stopped_resumed_and_deleted_by_clicking() {
+        let mut ui = Session::new();
+        assert!(ui.shows("Nothing here. Use “Add URL” to start a download."));
+
+        ui.click("Add URL");
+        assert!(ui.shows("Address"));
+        ui.write(0, "http://127.0.0.1:9/file.zip");
+        ui.click("OK");
+        assert!(!ui.shows("Address"), "the window stayed open");
+        let list = ui.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].url, "http://127.0.0.1:9/file.zip");
+        assert_eq!(list[0].status, Status::Queued);
+
+        // A new download is the selected one; clicking a line selects it.
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/other.iso");
+        ui.click("OK");
+        ui.click("file.zip");
+        ui.click("Stop");
+        let statuses = |ui: &Session| ui.list().iter().map(|d| d.status).collect::<Vec<_>>();
+        assert_eq!(statuses(&ui), [Status::Paused, Status::Queued]);
+        assert!(ui.shows("Paused"));
+        ui.click("Resume");
+        assert_eq!(statuses(&ui), [Status::Queued, Status::Queued]);
+        ui.click("Delete");
+        let left: Vec<String> = ui.list().into_iter().map(|d| d.name).collect();
+        assert_eq!(left, ["other.iso"]);
+        // Nothing is selected any more: the buttons do nothing.
+        ui.click("Delete");
+        assert_eq!(ui.list().len(), 1);
+    }
+
+    #[test]
+    fn a_bad_link_is_refused_and_cancel_closes_the_window() {
+        let mut ui = Session::new();
+        ui.click("Add URL");
+        ui.write(0, "hello");
+        ui.click("OK");
+        assert!(ui.shows(ENGLISH_BAD_LINK));
+        assert!(ui.list().is_empty());
+        ui.click("Cancel");
+        assert!(!ui.shows("Address"));
+    }
+
+    const ENGLISH_BAD_LINK: &str =
+        "Enter a web, FTP or magnet link (http://, https://, ftp://, magnet:)";
+
+    #[test]
+    fn options_are_changed_by_clicking_and_typing() {
+        let mut ui = Session::new();
+        ui.click("Options");
+        ui.click("BitTorrent: keep sharing after the download");
+        ui.click("BitTorrent: accept incoming connections");
+        ui.click("Dark theme");
+        let settings = ui.app.manager.settings();
+        assert!(settings.seed && settings.torrent_incoming && settings.dark);
+
+        // The speed limit is the first field, in kilobytes.
+        ui.write(0, "250");
+        assert_eq!(ui.app.manager.settings().speed_limit, 250 * 1024);
+
+        ui.click("Close");
+        assert!(!ui.shows("Dark theme"));
+    }
+
+    #[test]
+    fn menus_open_their_windows_and_a_click_outside_closes_them() {
+        let mut ui = Session::new();
+        ui.click("Help");
+        ui.click("About");
+        assert!(ui.shows("A free, open-source download manager written in Rust."));
+        // Outside the window, on the dimmed background.
+        ui.drive(|window| {
+            window.point_at(iced::Point::new(5.0, 5.0));
+            window.simulate(iced_test::simulator::click());
+        });
+        assert!(!ui.shows("A free, open-source download manager written in Rust."));
+
+        ui.click("Downloads");
+        ui.click("Queues…");
+        ui.click("New queue");
+        assert_eq!(ui.app.manager.settings().queues.len(), 1);
+        ui.click("Close");
+
+        ui.click("Help");
+        ui.click("Browser integration…");
+        assert!(ui.shows("Connect the browsers"));
+        ui.click("Close");
+    }
+
+    #[test]
+    fn an_update_is_announced_and_the_startup_check_can_be_turned_off() {
+        let mut ui = Session::new();
+        ui.click("Help");
+        ui.click("Check for updates…");
+        assert!(ui.shows("Looking for a newer version…"));
+
+        let update = dm_core::Update {
+            version: "9.0.0".to_owned(),
+            page: "https://example.org/releases".to_owned(),
+            installer: Some(dm_core::Installer {
+                url: "https://example.org/setup.exe".to_owned(),
+                file_name: "setup.exe".to_owned(),
+                sha256: None,
+            }),
+        };
+        let _ = ui
+            .app
+            .update(Message::UpdateChecked(Ok(Some(update)), true));
+        assert!(ui.shows("Download and install") && ui.shows("Open the download page"));
+
+        ui.click("Look for updates when the app starts");
+        assert!(!ui.app.manager.settings().check_updates);
+
+        let _ = ui.app.update(Message::UpdateChecked(Ok(None), true));
+        assert!(ui.shows(&format!(
+            "You have the latest version ({})",
+            env!("CARGO_PKG_VERSION")
+        )));
+        ui.click("Close");
+        assert!(!ui.shows("Updates"));
+    }
 }
