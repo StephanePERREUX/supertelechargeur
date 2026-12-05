@@ -43,3 +43,11 @@ The menu and the popup follow the browser's language (English and French;
 add a folder under `_locales/` for another one).
 
 Downloads that need a form submission (POST) cannot be taken over.
+
+## Videos
+
+Players load their video in the background, so there is no link to click.
+Start the video, then open the extension's popup: the streams seen in the tab
+(HLS playlists and plain video files) are listed with a **Download** button.
+Streams protected by DRM, live broadcasts, and streams whose sound and picture
+are separate cannot be saved.

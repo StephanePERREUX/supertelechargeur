@@ -1,13 +1,47 @@
 {
-  "description": { "message": "Send downloads to the SuperIDM download manager." },
-  "menuDownload": { "message": "Download with SuperIDM" },
-  "capture": { "message": "Take over the browser's downloads" },
-  "minSizeBefore": { "message": "Except files under" },
-  "minSizeAfter": { "message": "MB" },
-  "looking": { "message": "Looking for the app…" },
-  "connected": { "message": "Connected to $1 $2" },
-  "appError": { "message": "The app answered with an error." },
-  "unreachable": { "message": "The app is not reachable. Run “superidm-host install”, then restart the browser." },
-  "lastFailed": { "message": "Last attempt failed: $1" },
-  "noAnswer": { "message": "no answer from SuperIDM" }
+  "description": {
+    "message": "Send downloads to the SuperIDM download manager."
+  },
+  "menuDownload": {
+    "message": "Download with SuperIDM"
+  },
+  "capture": {
+    "message": "Take over the browser's downloads"
+  },
+  "minSizeBefore": {
+    "message": "Except files under"
+  },
+  "minSizeAfter": {
+    "message": "MB"
+  },
+  "looking": {
+    "message": "Looking for the app…"
+  },
+  "connected": {
+    "message": "Connected to $1 $2"
+  },
+  "appError": {
+    "message": "The app answered with an error."
+  },
+  "unreachable": {
+    "message": "The app is not reachable. Run “superidm-host install”, then restart the browser."
+  },
+  "lastFailed": {
+    "message": "Last attempt failed: $1"
+  },
+  "noAnswer": {
+    "message": "no answer from SuperIDM"
+  },
+  "mediaTitle": {
+    "message": "Videos on this page"
+  },
+  "mediaNone": {
+    "message": "No video detected on this page yet. Start playing it, then open this again."
+  },
+  "mediaDownload": {
+    "message": "Download"
+  },
+  "mediaSent": {
+    "message": "Sent"
+  }
 }

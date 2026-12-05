@@ -1,13 +1,47 @@
 {
-  "description": { "message": "Envoie les téléchargements au gestionnaire SuperIDM." },
-  "menuDownload": { "message": "Télécharger avec SuperIDM" },
-  "capture": { "message": "Prendre en charge les téléchargements du navigateur" },
-  "minSizeBefore": { "message": "Sauf les fichiers de moins de" },
-  "minSizeAfter": { "message": "Mo" },
-  "looking": { "message": "Recherche de l'application…" },
-  "connected": { "message": "Connecté à $1 $2" },
-  "appError": { "message": "L'application a répondu par une erreur." },
-  "unreachable": { "message": "L'application est injoignable. Lancez « superidm-host install », puis redémarrez le navigateur." },
-  "lastFailed": { "message": "Dernier envoi en échec : $1" },
-  "noAnswer": { "message": "aucune réponse de SuperIDM" }
+  "description": {
+    "message": "Envoie les téléchargements au gestionnaire SuperIDM."
+  },
+  "menuDownload": {
+    "message": "Télécharger avec SuperIDM"
+  },
+  "capture": {
+    "message": "Prendre en charge les téléchargements du navigateur"
+  },
+  "minSizeBefore": {
+    "message": "Sauf les fichiers de moins de"
+  },
+  "minSizeAfter": {
+    "message": "Mo"
+  },
+  "looking": {
+    "message": "Recherche de l'application…"
+  },
+  "connected": {
+    "message": "Connecté à $1 $2"
+  },
+  "appError": {
+    "message": "L'application a répondu par une erreur."
+  },
+  "unreachable": {
+    "message": "L'application est injoignable. Lancez « superidm-host install », puis redémarrez le navigateur."
+  },
+  "lastFailed": {
+    "message": "Dernier envoi en échec : $1"
+  },
+  "noAnswer": {
+    "message": "aucune réponse de SuperIDM"
+  },
+  "mediaTitle": {
+    "message": "Vidéos de cette page"
+  },
+  "mediaNone": {
+    "message": "Aucune vidéo détectée sur cette page pour l'instant. Lancez la lecture, puis rouvrez cette fenêtre."
+  },
+  "mediaDownload": {
+    "message": "Télécharger"
+  },
+  "mediaSent": {
+    "message": "Envoyé"
+  }
 }

@@ -26,11 +26,13 @@ async function requestHeaders(url, referrer) {
   return headers;
 }
 
-async function sendToApp(url, referrer) {
+async function sendToApp(url, referrer, fileName) {
   let reply;
   try {
     const headers = await requestHeaders(url, referrer);
-    reply = await api.runtime.sendNativeMessage(HOST, { type: "add", url, headers });
+    const message = { type: "add", url, headers };
+    if (fileName) message.file_name = fileName;
+    reply = await api.runtime.sendNativeMessage(HOST, message);
   } catch (error) {
     reply = { ok: false, error: String(error?.message ?? error) };
   }
@@ -72,4 +74,73 @@ api.downloads.onCreated.addListener(async (item) => {
   } catch {
     // Already finished or removed: the user simply has the file twice.
   }
+});
+
+// ----- Videos playing in the page -------------------------------------------
+// Players fetch their video in the background, so the address never shows up
+// as a link. Responses that look like a video are remembered per tab and
+// offered in the popup.
+
+const MEDIA_LIMIT = 30;
+const MIN_MEDIA_BYTES = 1024 * 1024;
+const mediaKey = (tabId) => `media:${tabId}`;
+
+function describeMedia(details) {
+  const header = (name) =>
+    details.responseHeaders?.find((h) => h.name.toLowerCase() === name)?.value ?? "";
+  const type = header("content-type").toLowerCase();
+  const path = new URL(details.url).pathname.toLowerCase();
+  if (type.includes("mpegurl") || path.endsWith(".m3u8")) return { kind: "HLS", size: 0 };
+
+  // Whole files only: the pieces of a segmented stream are useless alone.
+  const isSegment = type === "video/mp2t" || /\.(ts|m4s)$/.test(path);
+  const isVideo = type.startsWith("video/") || /\.(mp4|webm|mkv|mov)$/.test(path);
+  if (!isVideo || isSegment) return null;
+  const total = Number(header("content-range").split("/")[1]) || Number(header("content-length"));
+  if (total > 0 && total < MIN_MEDIA_BYTES) return null;
+  return { kind: "video", size: total || 0 };
+}
+
+// Storage writes are read-modify-write: one at a time.
+let mediaWrites = Promise.resolve();
+function updateMedia(tabId, change) {
+  mediaWrites = mediaWrites
+    .then(async () => {
+      const key = mediaKey(tabId);
+      const list = (await api.storage.session.get(key))[key] ?? [];
+      const next = change(list);
+      if (next === list) return;
+      if (next.length === 0) await api.storage.session.remove(key);
+      else await api.storage.session.set({ [key]: next });
+      await api.action.setBadgeText({ tabId, text: next.length ? String(next.length) : "" });
+    })
+    .catch(() => {});
+}
+
+api.webRequest.onResponseStarted.addListener(
+  (details) => {
+    if (details.tabId < 0 || details.statusCode >= 300) return;
+    const media = describeMedia(details);
+    if (!media) return;
+    updateMedia(details.tabId, (list) =>
+      list.some((entry) => entry.url === details.url) || list.length >= MEDIA_LIMIT
+        ? list
+        : [...list, { url: details.url, ...media }],
+    );
+  },
+  { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other"] },
+  ["responseHeaders"],
+);
+
+// A new page in the tab makes the old videos irrelevant.
+api.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.url) updateMedia(tabId, (list) => (list.length ? [] : list));
+});
+api.tabs.onRemoved.addListener((tabId) => api.storage.session.remove(mediaKey(tabId)));
+
+// The popup asks for a detected video to be sent to the app.
+api.runtime.onMessage.addListener((message, _sender, respond) => {
+  if (message?.type !== "download") return false;
+  sendToApp(message.url, message.referrer, message.fileName).then(respond);
+  return true;
 });
