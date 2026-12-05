@@ -91,6 +91,24 @@ pub struct Settings {
     /// BitTorrent: accept connections from other peers, which opens a port.
     #[serde(default)]
     pub torrent_incoming: bool,
+    /// BitTorrent: keep sharing a torrent once it is downloaded.
+    #[serde(default)]
+    pub seed: bool,
+    /// BitTorrent: stop sharing once this much has been sent, as a
+    /// percentage of what was downloaded; 0 for no limit.
+    #[serde(default = "default_seed_ratio")]
+    pub seed_ratio: u32,
+    /// Look for a newer version when the app starts.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_seed_ratio() -> u32 {
+    100
 }
 
 /// A named queue: its downloads run side by side up to its own limit, and
@@ -139,6 +157,9 @@ impl Settings {
             queues: Vec::new(),
             upload_limit: 0,
             torrent_incoming: false,
+            seed: false,
+            seed_ratio: default_seed_ratio(),
+            check_updates: true,
         }
     }
 
@@ -192,6 +213,8 @@ pub struct DownloadInfo {
     pub speed: u64,
     /// Bytes per second sent to other peers (BitTorrent), 0 unless running.
     pub upload_speed: u64,
+    /// A finished torrent still being shared; pausing it stops that.
+    pub seeding: bool,
     pub queue: u32,
     pub error: Option<String>,
     /// The finished file once completed; where it will be before that.
@@ -209,6 +232,8 @@ struct Entry {
     /// Present while a task is alive, which can outlast `Status::Running`
     /// for the moment a paused download takes to wind down.
     task: Option<Task>,
+    /// Present while a finished torrent is shared: its token stops that.
+    seeding: Option<Task>,
     removed: bool,
     speed: SpeedMeter,
 }
@@ -437,6 +462,7 @@ fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
             error: row.get(9)?,
             path: row.get::<_, Option<String>>(10)?.map(PathBuf::from),
             task: None,
+            seeding: None,
             removed: false,
             speed: SpeedMeter::default(),
         })
@@ -493,6 +519,7 @@ impl Manager {
                 error: None,
                 path: None,
                 task: None,
+                seeding: None,
                 removed: false,
                 speed: SpeedMeter::default(),
             });
@@ -551,9 +578,11 @@ impl Manager {
         self.shared.schedule();
     }
 
-    /// Stops a running or queued download; its progress is kept.
+    /// Stops a running or queued download; its progress is kept. On a
+    /// finished torrent, stops sharing it.
     pub fn pause(&self, id: i64) {
         self.shared.with_entry(id, |entry| {
+            entry.stop_seeding();
             if matches!(entry.status, Status::Running | Status::Queued) {
                 entry.status = Status::Paused;
                 if let Some(task) = &entry.task {
@@ -584,6 +613,7 @@ impl Manager {
                 return;
             };
             let entry = &mut inner.entries[index];
+            entry.stop_seeding();
             if let Some(task) = &entry.task {
                 // The task still owns the files; `finished` completes the removal.
                 entry.removed = true;
@@ -605,6 +635,13 @@ impl Manager {
             .filter(|entry| !entry.removed)
             .map(|entry| {
                 entry.sync_with_task();
+                if entry
+                    .seeding
+                    .as_ref()
+                    .is_some_and(|s| !s.progress.is_seeding())
+                {
+                    entry.seeding = None;
+                }
                 let speed = match entry.status {
                     Status::Running => entry.speed.update(entry.downloaded),
                     _ => {
@@ -621,10 +658,12 @@ impl Manager {
                     downloaded: entry.downloaded,
                     total: entry.total,
                     speed,
-                    upload_speed: match (&entry.task, entry.status) {
-                        (Some(task), Status::Running) => task.progress.upload_speed(),
+                    upload_speed: match (&entry.task, &entry.seeding, entry.status) {
+                        (Some(task), _, Status::Running) => task.progress.upload_speed(),
+                        (_, Some(seeding), _) => seeding.progress.upload_speed(),
                         _ => 0,
                     },
+                    seeding: entry.seeding.is_some(),
                     queue: entry.request.queue,
                     error: entry.error.clone(),
                     path: entry.path.clone(),
@@ -684,11 +723,15 @@ impl Manager {
                 if let Some(task) = &entry.task {
                     task.cancel.cancel();
                 }
+                entry.stop_seeding();
             }
         }
         let busy = || {
             let inner = self.shared.inner.lock().unwrap();
-            inner.entries.iter().any(|entry| entry.task.is_some())
+            inner.entries.iter().any(|entry| {
+                let sharing = entry.seeding.as_ref();
+                entry.task.is_some() || sharing.is_some_and(|s| s.progress.is_seeding())
+            })
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while busy() && Instant::now() < deadline {
@@ -706,6 +749,12 @@ fn report<T>(result: rusqlite::Result<T>) {
 }
 
 impl Entry {
+    fn stop_seeding(&mut self) {
+        if let Some(seeding) = &self.seeding {
+            seeding.cancel.cancel();
+        }
+    }
+
     fn sync_with_task(&mut self) {
         // Until the task has settled on a file it has nothing to report, and
         // the figures saved from the previous run are the ones to show.
@@ -853,6 +902,10 @@ impl Shared {
             let connections = inner.settings.connections;
             let upload_limit = inner.settings.upload_limit;
             let incoming = inner.settings.torrent_incoming;
+            let seed = inner.settings.seed.then(|| engine::Seed {
+                ratio_percent: inner.settings.seed_ratio,
+                stop: CancellationToken::new(),
+            });
             let entry = &mut inner.entries[index];
             entry.status = Status::Running;
             entry.error = None;
@@ -871,28 +924,43 @@ impl Shared {
             opts.upload_limit = upload_limit;
             // Any free port, on every address of the machine.
             opts.torrent_listen = incoming.then(|| (std::net::Ipv6Addr::UNSPECIFIED, 0).into());
+            opts.seed = seed.clone();
 
             let id = entry.id;
             inner.persist(&inner.entries[index]);
             let shared = self.clone();
             self.handle.spawn(async move {
                 let client = shared.client.lock().unwrap().clone();
-                let result = engine::download(&client, &opts, progress, cancel).await;
-                shared.finished(id, result);
+                let result = engine::download(&client, &opts, progress.clone(), cancel).await;
+                // Only a torrent goes on being shared, and only when asked.
+                let seeding = seed.filter(|_| progress.is_seeding()).map(|seed| Task {
+                    progress,
+                    cancel: seed.stop,
+                });
+                shared.finished(id, result, seeding);
             });
         }
     }
 
-    fn finished(self: &Arc<Self>, id: i64, result: Result<PathBuf>) {
+    fn finished(self: &Arc<Self>, id: i64, result: Result<PathBuf>, seeding: Option<Task>) {
         {
             let mut inner = self.inner.lock().unwrap();
             let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
+                if let Some(seeding) = seeding {
+                    seeding.cancel.cancel();
+                }
                 return;
             };
             let on_complete = inner.settings.on_complete.clone();
             let entry = &mut inner.entries[index];
             entry.sync_with_task();
             entry.task = None;
+            entry.seeding = seeding;
+            // Removed, or the app is closing, while the download was ending.
+            if entry.removed || inner.stopped {
+                inner.entries[index].stop_seeding();
+            }
+            let entry = &mut inner.entries[index];
             match result {
                 Ok(path) => {
                     entry.status = Status::Completed;

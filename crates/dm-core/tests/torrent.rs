@@ -172,3 +172,53 @@ async fn torrent_contents_can_be_listed_and_chosen() {
     assert!(other != *first, "the whole torrent was downloaded");
     seeder.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_torrent_is_shared_until_told_to_stop() {
+    let source = tempfile::tempdir().unwrap();
+    let data = payload(1_000_000);
+    std::fs::write(source.path().join("song.bin"), &*data).unwrap();
+    let (seeder, torrent, peer) = seed(&source.path().join("song.bin")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(torrent.as_magnet().to_string(), dir.path(), peer);
+    // A port nobody uses, so that the next peer knows where to knock.
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let here = SocketAddr::from(([127, 0, 0, 1], port));
+    opts.torrent_listen = Some(here);
+    let stop = CancellationToken::new();
+    opts.seed = Some(dm_core::Seed {
+        ratio_percent: 0,
+        stop: stop.clone(),
+    });
+    let client = default_client().unwrap();
+    let progress = Arc::new(Progress::default());
+
+    let fetching = download(&client, &opts, progress.clone(), CancellationToken::new());
+    tokio::time::timeout(Duration::from_secs(60), fetching)
+        .await
+        .expect("the torrent did not finish in time")
+        .unwrap();
+    assert!(progress.is_seeding());
+    // The first seeder leaves: from now on the data can only come from us.
+    seeder.stop().await;
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let second = options(torrent.as_magnet().to_string(), elsewhere.path(), here);
+    let fetching = download(&client, &second, Arc::default(), CancellationToken::new());
+    let copy = tokio::time::timeout(Duration::from_secs(60), fetching)
+        .await
+        .expect("nothing was shared in time")
+        .unwrap();
+    assert!(std::fs::read(copy).unwrap() == *data);
+
+    stop.cancel();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while progress.is_seeding() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!progress.is_seeding(), "sharing did not stop");
+    assert_eq!(progress.upload_speed(), 0);
+}

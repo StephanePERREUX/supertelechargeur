@@ -51,6 +51,8 @@ pub enum Error {
     Ftp(String),
     #[error("this stream cannot be downloaded: {0}")]
     Stream(String),
+    #[error("cannot check for updates: {0}")]
+    Update(String),
     #[error("a download task crashed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("database error: {0}")]
@@ -91,6 +93,20 @@ pub struct DownloadOptions {
     /// only connect outwards. On an unspecified address the router is asked
     /// (UPnP) to let them through.
     pub torrent_listen: Option<std::net::SocketAddr>,
+    /// BitTorrent: keep sharing once the download is complete.
+    pub seed: Option<Seed>,
+}
+
+/// How a finished torrent goes on being shared. The download itself returns
+/// as soon as the data is there; sharing carries on in the background, and
+/// [`Progress::is_seeding`] tells while it lasts.
+#[derive(Debug, Clone)]
+pub struct Seed {
+    /// Stop once this much has been sent, as a percentage of what was
+    /// downloaded; 0 to go on until told to stop.
+    pub ratio_percent: u32,
+    /// Cancel it to stop sharing.
+    pub stop: CancellationToken,
 }
 
 impl DownloadOptions {
@@ -109,6 +125,7 @@ impl DownloadOptions {
             only_files: None,
             upload_limit: 0,
             torrent_listen: None,
+            seed: None,
         }
     }
 
@@ -133,6 +150,7 @@ pub struct Progress {
     total: AtomicU64,
     path: Mutex<Option<PathBuf>>,
     upload_speed: AtomicU64,
+    seeding: std::sync::atomic::AtomicBool,
 }
 
 impl Progress {
@@ -164,7 +182,6 @@ impl Progress {
         *self.path.lock().unwrap() = Some(path.to_owned());
     }
 
-    /// Where the finished file will be; `None` until the name has been settled.
     /// Bytes per second being sent to other peers (BitTorrent only).
     pub fn upload_speed(&self) -> u64 {
         self.upload_speed.load(Ordering::Relaxed)
@@ -174,6 +191,16 @@ impl Progress {
         self.upload_speed.store(speed, Ordering::Relaxed);
     }
 
+    /// Whether a finished torrent is still being shared with other peers.
+    pub fn is_seeding(&self) -> bool {
+        self.seeding.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_seeding(&self, seeding: bool) {
+        self.seeding.store(seeding, Ordering::Relaxed);
+    }
+
+    /// Where the finished file will be; `None` until the name has been settled.
     pub fn path(&self) -> Option<PathBuf> {
         self.path.lock().unwrap().clone()
     }

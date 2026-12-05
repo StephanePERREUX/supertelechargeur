@@ -5,8 +5,8 @@
 //! Data is written straight to its final place (a file, or a folder for a
 //! torrent of several files). An interrupted download is resumed by checking
 //! what is already there. Pieces are shared with other peers while the
-//! download runs, as the protocol expects, and sharing stops when it ends.
-//! No port is opened for incoming connections.
+//! download runs, as the protocol expects. Sharing stops when it ends,
+//! unless the download asks to go on (`DownloadOptions::seed`).
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -195,9 +195,58 @@ pub(crate) async fn download(
         _ = cancel.cancelled() => Err(Error::Cancelled),
         outcome = run(&session, source, opts, progress) => outcome,
     };
-    progress.set_upload_speed(0);
-    session.stop().await;
-    outcome
+    match (outcome, &opts.seed) {
+        (Ok((target, handle)), Some(seed)) => {
+            // Set before returning, so that the caller never sees a finished
+            // download that is not yet known to be shared.
+            progress.set_seeding(true);
+            let (seed, progress) = (seed.clone(), progress.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = seed.stop.cancelled() => {}
+                    _ = share(&handle, seed.ratio_percent, &progress) => {}
+                }
+                progress.set_upload_speed(0);
+                session.stop().await;
+                progress.set_seeding(false);
+            });
+            Ok(target)
+        }
+        (outcome, _) => {
+            progress.set_upload_speed(0);
+            session.stop().await;
+            outcome.map(|(target, _)| target)
+        }
+    }
+}
+
+type Handle = Arc<librqbit::ManagedTorrent>;
+
+fn upload_speed(stats: &librqbit::TorrentStats) -> u64 {
+    let megabytes = stats
+        .live
+        .as_ref()
+        .map_or(0.0, |live| live.upload_speed.mbps);
+    (megabytes * 1024.0 * 1024.0) as u64
+}
+
+/// Whether enough has been sent: `percent` of what was downloaded.
+fn shared_enough(uploaded: u64, downloaded: u64, percent: u32) -> bool {
+    percent > 0 && uploaded as u128 * 100 >= downloaded as u128 * percent as u128
+}
+
+/// Reports the upload speed of a finished torrent until enough was sent.
+async fn share(handle: &Handle, ratio_percent: u32, progress: &Progress) {
+    loop {
+        let stats = handle.stats();
+        progress.set_upload_speed(upload_speed(&stats));
+        if stats.error.is_some()
+            || shared_enough(stats.uploaded_bytes, stats.progress_bytes, ratio_percent)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn run(
@@ -205,7 +254,7 @@ async fn run(
     source: Source,
     opts: &DownloadOptions,
     progress: &Progress,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Handle)> {
     // For a magnet link this waits for a peer to send the description.
     let handle = session
         .add_torrent(source.torrent(), Some(add_options(opts)))
@@ -235,16 +284,12 @@ async fn run(
         let stats = handle.stats();
         progress.set_total(stats.total_bytes);
         progress.set_downloaded(stats.progress_bytes);
-        let megabytes = stats
-            .live
-            .as_ref()
-            .map_or(0.0, |live| live.upload_speed.mbps);
-        progress.set_upload_speed((megabytes * 1024.0 * 1024.0) as u64);
+        progress.set_upload_speed(upload_speed(&stats));
         if let Some(error) = stats.error {
             return Err(failed(error));
         }
         if stats.finished {
-            return Ok(target);
+            return Ok((target, handle));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -253,6 +298,15 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_stops_at_the_ratio_asked_for() {
+        assert!(!shared_enough(u64::MAX, 10, 0), "0 means no limit");
+        assert!(!shared_enough(99, 100, 100));
+        assert!(shared_enough(100, 100, 100));
+        assert!(shared_enough(150, 100, 150) && !shared_enough(149, 100, 150));
+        assert!(shared_enough(u64::MAX, u64::MAX, 100), "no overflow");
+    }
 
     #[test]
     fn recognises_torrents() {

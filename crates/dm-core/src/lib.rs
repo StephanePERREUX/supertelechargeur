@@ -15,10 +15,11 @@ mod kind;
 mod limiter;
 mod manager;
 mod torrent;
+mod update;
 
 pub use command::FILE_PLACEHOLDER;
 pub use engine::{
-    DownloadOptions, Error, Progress, Result, client_with_proxy, default_client, download,
+    DownloadOptions, Error, Progress, Result, Seed, client_with_proxy, default_client, download,
     is_ffmpeg_missing,
 };
 pub use ffmpeg::{
@@ -34,3 +35,4 @@ pub use manager::{
 pub use reqwest::Client;
 pub use tokio_util::sync::CancellationToken;
 pub use torrent::{TorrentFile, is_torrent_link, local_torrent_url, torrent_contents};
+pub use update::{Installer, RELEASES_PAGE, Update, check_update, update_url};

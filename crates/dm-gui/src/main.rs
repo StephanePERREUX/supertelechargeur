@@ -275,7 +275,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let boot = {
         let manager = manager.clone();
-        move || App::new(manager.clone())
+        move || {
+            let app = App::new(manager.clone());
+            let task = match app.settings.check_updates {
+                true => check_for_update(false),
+                false => Task::none(),
+            };
+            (app, task)
+        }
     };
     let outcome = iced::application(boot, App::update, App::view)
         .title(APP_NAME)
@@ -407,6 +414,19 @@ enum Dialog {
     Grab,
     Queues,
     Browsers,
+    Update,
+}
+
+/// Where the search for a newer version stands.
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Unknown,
+    Checking,
+    UpToDate,
+    Available(dm_core::Update),
+    /// The installer is on its way.
+    Downloading(dm_core::Update, Arc<dm_core::Progress>),
+    Failed(String),
 }
 
 /// What a menu entry or a toolbar button does.
@@ -430,6 +450,7 @@ enum Action {
     /// Move the selected download to that queue.
     MoveTo(u32),
     Browsers,
+    CheckUpdates,
     About,
 }
 
@@ -493,6 +514,14 @@ enum Message {
     ConnectBrowsers,
     OpenExtensionFolder,
     IncomingToggled(bool),
+    SeedToggled(bool),
+    UpdatesToggled(bool),
+    /// The answer, and whether somebody asked (rather than the app on starting).
+    UpdateChecked(Result<Option<dm_core::Update>, String>, bool),
+    InstallUpdate,
+    UpdateDownloaded(Result<PathBuf, String>),
+    OpenUpdatePage,
+    SeedRatioChanged(String),
 }
 
 /// An hour of the day, as offered by the schedule pickers.
@@ -648,8 +677,10 @@ struct App {
     listing: Option<CancellationToken>,
     /// BitTorrent upload limit as typed, in KB/s.
     upload_limit: String,
+    seed_ratio: String,
     /// Whether connecting the browsers worked, once tried.
     browsers: Option<Result<(), String>>,
+    update: UpdateState,
     /// Local time of day at the last refresh, in minutes.
     minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
@@ -661,6 +692,7 @@ impl App {
     fn new(manager: Manager) -> Self {
         let settings = manager.settings();
         let settings_upload = settings.upload_limit;
+        let seed_ratio = settings.seed_ratio.to_string();
         let limit = match settings.speed_limit {
             0 => String::new(),
             bytes => (bytes / 1024).max(1).to_string(),
@@ -687,11 +719,13 @@ impl App {
                 ..Grabber::default()
             },
             browsers: None,
+            update: UpdateState::Unknown,
             queue_filter: None,
             add_dir: None,
             add_queue: 0,
             contents: None,
             listing: None,
+            seed_ratio,
             upload_limit: match settings_upload {
                 0 => String::new(),
                 bytes => (bytes / 1024).max(1).to_string(),
@@ -802,12 +836,19 @@ impl App {
     fn is_enabled(&self, action: Action) -> bool {
         let selected = self.selected_item().map(|item| item.status);
         let any = |wanted: &[Status]| self.items.iter().any(|item| wanted.contains(&item.status));
+        // Stopping a finished torrent stops sharing it.
+        let sharing = |item: &DownloadInfo| item.seeding;
         match action {
             Action::Resume => matches!(selected, Some(Status::Paused | Status::Failed)),
-            Action::Stop => matches!(selected, Some(Status::Running | Status::Queued)),
+            Action::Stop => {
+                matches!(selected, Some(Status::Running | Status::Queued))
+                    || self.selected_item().is_some_and(sharing)
+            }
             Action::Delete | Action::OpenFolder | Action::MoveTo(_) => selected.is_some(),
             Action::ResumeAll => any(&[Status::Paused, Status::Failed]),
-            Action::StopAll => any(&[Status::Running, Status::Queued]),
+            Action::StopAll => {
+                any(&[Status::Running, Status::Queued]) || self.items.iter().any(sharing)
+            }
             Action::DeleteCompleted => any(&[Status::Completed]),
             _ => true,
         }
@@ -1109,6 +1150,64 @@ impl App {
                 self.settings.torrent_incoming = incoming;
                 self.manager.set_settings(self.settings.clone());
             }
+            Message::UpdatesToggled(check) => {
+                self.settings.check_updates = check;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::UpdateChecked(outcome, asked) => {
+                self.update = match outcome {
+                    Ok(Some(update)) => UpdateState::Available(update),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(error) => UpdateState::Failed(error),
+                };
+                // Unasked, only good news is worth interrupting for.
+                if !asked
+                    && self.dialog.is_none()
+                    && matches!(self.update, UpdateState::Available(_))
+                {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            Message::OpenUpdatePage => {
+                let page = match &self.update {
+                    UpdateState::Available(update) => update.page.as_str(),
+                    _ => dm_core::RELEASES_PAGE,
+                };
+                let _ = open::that(page);
+            }
+            Message::InstallUpdate => {
+                let UpdateState::Available(update) = &self.update else {
+                    return Task::none();
+                };
+                let Some(installer) = update.installer.clone() else {
+                    return Task::none();
+                };
+                let progress = Arc::new(dm_core::Progress::default());
+                self.update = UpdateState::Downloading(update.clone(), progress.clone());
+                return Task::perform(
+                    fetch_installer(installer, progress),
+                    Message::UpdateDownloaded,
+                );
+            }
+            Message::UpdateDownloaded(outcome) => {
+                let started = outcome.and_then(|installer| {
+                    open::that(&installer).map_err(|error| error.to_string())
+                });
+                match started {
+                    // The installer replaces this program, which must not be running.
+                    Ok(()) => return iced::exit(),
+                    Err(error) => self.update = UpdateState::Failed(error),
+                }
+            }
+            Message::SeedToggled(seed) => {
+                self.settings.seed = seed;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::SeedRatioChanged(typed) => {
+                self.seed_ratio = typed.chars().filter(char::is_ascii_digit).take(5).collect();
+                self.settings.seed_ratio = self.seed_ratio.parse().unwrap_or(0);
+                self.manager.set_settings(self.settings.clone());
+            }
             Message::DarkToggled(dark) => {
                 self.settings.dark = dark;
                 self.manager.set_settings(self.settings.clone());
@@ -1174,6 +1273,13 @@ impl App {
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::CheckUpdates => {
+                self.dialog = Some(Dialog::Update);
+                if !matches!(self.update, UpdateState::Downloading(..)) {
+                    self.update = UpdateState::Checking;
+                    return Some(check_for_update(true));
+                }
+            }
             Action::Browsers => {
                 self.browsers = None;
                 self.dialog = Some(Dialog::Browsers);
@@ -1205,6 +1311,9 @@ impl App {
             Action::StopAll => {
                 for id in with_status(&self.items, &[Status::Running, Status::Queued]) {
                     self.manager.pause(id);
+                }
+                for item in self.items.iter().filter(|item| item.seeding) {
+                    self.manager.pause(item.id);
                 }
             }
             Action::DeleteCompleted => {
@@ -1326,6 +1435,7 @@ impl App {
                 Dialog::Grab => self.grab_dialog(t),
                 Dialog::Queues => self.queues_dialog(t),
                 Dialog::Browsers => self.browsers_dialog(t),
+                Dialog::Update => self.update_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -1400,6 +1510,7 @@ impl App {
             }
             Menu::Help => vec![
                 entry(t.browsers_menu, Action::Browsers),
+                entry(t.update_menu, Action::CheckUpdates),
                 None,
                 entry(t.about, Action::About),
             ],
@@ -1840,6 +1951,75 @@ impl App {
             .into()
     }
 
+    fn update_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let note = |content: String| text(content).size(13);
+        let mut content = column![text(t.update_title).size(16)].spacing(12);
+        let mut buttons = row![space::horizontal()].spacing(8);
+        let running = env!("CARGO_PKG_VERSION");
+        match &self.update {
+            UpdateState::Unknown | UpdateState::Checking => {
+                content = content.push(note(t.update_checking.to_owned()));
+            }
+            UpdateState::UpToDate => {
+                content = content.push(note(format!("{} ({running})", t.update_none)));
+            }
+            UpdateState::Failed(error) => {
+                let error = self.language.error(error);
+                content = content.push(note(error).style(text::danger));
+                buttons = buttons.push(
+                    button(text(t.update_page).size(13))
+                        .on_press(Message::OpenUpdatePage)
+                        .style(button::secondary)
+                        .padding([6, 16]),
+                );
+            }
+            UpdateState::Available(update) => {
+                content = content.push(note(format!(
+                    "{} {} ({running} → {})",
+                    APP_NAME, t.update_found, update.version
+                )));
+                if update.installer.is_some() {
+                    content = content.push(note(t.update_install_note.to_owned()));
+                    buttons = buttons.push(
+                        button(text(t.update_install).size(13))
+                            .on_press(Message::InstallUpdate)
+                            .padding([6, 16]),
+                    );
+                }
+                buttons = buttons.push(
+                    button(text(t.update_page).size(13))
+                        .on_press(Message::OpenUpdatePage)
+                        .style(button::secondary)
+                        .padding([6, 16]),
+                );
+            }
+            UpdateState::Downloading(update, progress) => {
+                let done = match progress.total() {
+                    Some(total) if total > 0 => {
+                        format!(
+                            "{:.0} %",
+                            progress.downloaded() as f64 * 100.0 / total as f64
+                        )
+                    }
+                    _ => format_bytes(progress.downloaded(), &t.units),
+                };
+                content = content.push(note(format!(
+                    "{} {} — {done}",
+                    t.update_downloading, update.version
+                )));
+            }
+        }
+        content
+            .push(
+                checkbox(self.settings.check_updates)
+                    .label(t.update_auto)
+                    .text_size(13)
+                    .on_toggle(Message::UpdatesToggled),
+            )
+            .push(buttons.push(close_button(t)))
+            .into()
+    }
+
     fn browsers_dialog(&self, t: &'static Text) -> Element<'_, Message> {
         let mut content = column![
             text(t.browsers_title).size(16),
@@ -2101,6 +2281,21 @@ impl App {
                 .label(t.torrent_incoming)
                 .text_size(13)
                 .on_toggle(Message::IncomingToggled),
+            row![
+                checkbox(self.settings.seed)
+                    .label(t.seed_after)
+                    .text_size(13)
+                    .on_toggle(Message::SeedToggled),
+                space::horizontal(),
+                text(t.seed_until).size(13),
+                text_input(t.no_limit, &self.seed_ratio)
+                    .on_input(Message::SeedRatioChanged)
+                    .size(13)
+                    .width(60),
+                text("%").size(13),
+            ]
+            .spacing(8)
+            .align_y(Center),
             checkbox(self.settings.dark)
                 .label(t.dark_theme)
                 .text_size(13)
@@ -2110,6 +2305,39 @@ impl App {
         .spacing(12)
         .into()
     }
+}
+
+/// Asks whether a newer version was published.
+fn check_for_update(asked: bool) -> Task<Message> {
+    let check = async {
+        let client = dm_core::default_client().map_err(|error| error.to_string())?;
+        dm_core::check_update(&client, &dm_core::update_url(), env!("CARGO_PKG_VERSION"))
+            .await
+            .map_err(|error| error.to_string())
+    };
+    Task::perform(check, move |outcome| Message::UpdateChecked(outcome, asked))
+}
+
+/// Downloads the installer of an update next to the app's data.
+async fn fetch_installer(
+    installer: dm_core::Installer,
+    progress: Arc<dm_core::Progress>,
+) -> Result<PathBuf, String> {
+    let dir = dm_core::data_dir().join("updates");
+    // Whatever an earlier attempt left would be taken for the file itself.
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut options = dm_core::DownloadOptions::new(installer.url, dir);
+    options.file_name = Some(installer.file_name);
+    options.sha256 = installer.sha256;
+    let client = dm_core::default_client().map_err(|error| error.to_string())?;
+    dm_core::download(
+        &client,
+        &options,
+        progress,
+        dm_core::CancellationToken::new(),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn about_dialog(t: &'static Text) -> Element<'static, Message> {
@@ -2148,6 +2376,7 @@ fn table_row<'a>(name: String, cells: Vec<(String, f32)>) -> Element<'a, Message
 
 fn status_cell(item: &DownloadInfo, t: &Text) -> String {
     match (item.status, item.total) {
+        (Status::Completed, _) if item.seeding => t.sharing.to_owned(),
         (Status::Completed, _) => t.done.to_owned(),
         (Status::Failed, _) => t.failed.to_owned(),
         (Status::Queued, _) => t.waiting.to_owned(),
@@ -2258,6 +2487,7 @@ mod tests {
             total: Some(11 * 1024 * 1024),
             speed: 1024 * 1024,
             upload_speed: 0,
+            seeding: false,
             queue: 0,
             error: None,
             path: None,
@@ -2349,6 +2579,16 @@ mod tests {
         assert_eq!(status_cell(&paused, french), "En pause");
         assert_eq!(time_left_cell(&paused), "");
         assert_eq!(rate_cell(&paused, french), "");
+        assert_eq!(
+            status_cell(
+                &DownloadInfo {
+                    seeding: true,
+                    ..item("a.zip", Status::Completed)
+                },
+                french
+            ),
+            "Partage"
+        );
         assert_eq!(
             status_cell(&item("a.zip", Status::Completed), french),
             "Terminé"
