@@ -157,6 +157,8 @@ async fn torrent_contents_can_be_listed_and_chosen() {
     assert_eq!(seen, [("extras/two.bin", 400_000), ("one.bin", 900_000)]);
 
     opts.only_files = Some(vec![wanted]);
+    // Accepting incoming connections must not get in the way.
+    opts.torrent_listen = Some(([127, 0, 0, 1], 0).into());
     let fetching = download(&client, &opts, Arc::default(), CancellationToken::new());
     let path = tokio::time::timeout(Duration::from_secs(60), fetching)
         .await

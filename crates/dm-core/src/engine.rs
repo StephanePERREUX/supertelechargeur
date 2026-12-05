@@ -87,6 +87,10 @@ pub struct DownloadOptions {
     /// BitTorrent: cap on what is sent to other peers, in bytes per second;
     /// 0 for none.
     pub upload_limit: u64,
+    /// BitTorrent: where to accept connections from other peers, `None` to
+    /// only connect outwards. On an unspecified address the router is asked
+    /// (UPnP) to let them through.
+    pub torrent_listen: Option<std::net::SocketAddr>,
 }
 
 impl DownloadOptions {
@@ -104,6 +108,7 @@ impl DownloadOptions {
             torrent_discovery: true,
             only_files: None,
             upload_limit: 0,
+            torrent_listen: None,
         }
     }
 

@@ -281,7 +281,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .title(APP_NAME)
         .subscription(App::subscription)
         .theme(App::theme)
-        .window_size((1010.0, 690.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1010.0, 690.0),
+            icon: iced::window::icon::from_rgba(include_bytes!("icon64.rgba").to_vec(), 64, 64)
+                .ok(),
+            ..iced::window::Settings::default()
+        })
         .run();
 
     // Save progress before leaving; unfinished downloads restart next launch.
@@ -401,6 +406,7 @@ enum Dialog {
     Customize,
     Grab,
     Queues,
+    Browsers,
 }
 
 /// What a menu entry or a toolbar button does.
@@ -423,6 +429,7 @@ enum Action {
     Queues,
     /// Move the selected download to that queue.
     MoveTo(u32),
+    Browsers,
     About,
 }
 
@@ -483,6 +490,9 @@ enum Message {
     ContentsListed(Result<Vec<TorrentFile>, String>),
     ContentTick(usize, bool),
     UploadLimitChanged(String),
+    ConnectBrowsers,
+    OpenExtensionFolder,
+    IncomingToggled(bool),
 }
 
 /// An hour of the day, as offered by the schedule pickers.
@@ -512,6 +522,44 @@ impl Hour {
 impl std::fmt::Display for Hour {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:02}:00", self.0)
+    }
+}
+
+/// The bridge the browsers talk to, which ships next to this program.
+fn bridge_program() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let bridge = me.with_file_name(format!(
+        "supertelechargeur-host{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    bridge.exists().then_some(bridge)
+}
+
+/// The browser extension: next to the program once installed, at the root
+/// of the source tree when run from a build.
+fn extension_folder() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    me.ancestors()
+        .skip(1)
+        .take(3)
+        .map(|folder| folder.join("extension"))
+        .find(|folder| folder.join("manifest.json").exists())
+}
+
+/// Has the bridge register itself with the browsers of this user.
+fn connect_browsers(bridge: &std::path::Path) -> Result<(), String> {
+    let mut command = std::process::Command::new(bridge);
+    command.arg("install");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(|error| error.to_string())?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
     }
 }
 
@@ -600,6 +648,8 @@ struct App {
     listing: Option<CancellationToken>,
     /// BitTorrent upload limit as typed, in KB/s.
     upload_limit: String,
+    /// Whether connecting the browsers worked, once tried.
+    browsers: Option<Result<(), String>>,
     /// Local time of day at the last refresh, in minutes.
     minute: u16,
     /// Speed limit as typed, in KB/s; empty means unlimited.
@@ -636,6 +686,7 @@ impl App {
                 depth: 1,
                 ..Grabber::default()
             },
+            browsers: None,
             queue_filter: None,
             add_dir: None,
             add_queue: 0,
@@ -677,17 +728,13 @@ impl App {
     /// link goes through the usual dialog, several are queued at once.
     fn dropped(&mut self, path: &std::path::Path) {
         let t = self.language.text();
-        // A torrent file is a download in itself.
+        // A torrent file is a download in itself: offer it in the dialog,
+        // where its content, folder and queue can be chosen.
         if let Some(url) = dm_core::local_torrent_url(path) {
-            let request = NewDownload {
-                url,
-                dir: self.settings.download_dir.clone(),
-                ..NewDownload::default()
-            };
-            match self.manager.add(request) {
-                Ok(id) => self.selected = Some(id),
-                Err(error) => self.error = Some(format!("{}: {error}", t.cannot_add)),
-            }
+            self.url = url;
+            self.contents = None;
+            self.error = None;
+            self.dialog = Some(Dialog::Add);
             return;
         }
         let small =
@@ -884,6 +931,17 @@ impl App {
                     entry.1 = ticked;
                 }
             }
+            Message::ConnectBrowsers => {
+                self.browsers = Some(match bridge_program() {
+                    Some(bridge) => connect_browsers(&bridge),
+                    None => Err(t.browsers_missing.to_owned()),
+                });
+            }
+            Message::OpenExtensionFolder => {
+                if let Some(folder) = extension_folder() {
+                    let _ = open::that(folder);
+                }
+            }
             Message::UploadLimitChanged(typed) => {
                 self.upload_limit = typed.chars().filter(char::is_ascii_digit).take(9).collect();
                 let kilobytes: u64 = self.upload_limit.parse().unwrap_or(0);
@@ -1047,6 +1105,10 @@ impl App {
                 self.settings.sort_by_type = sort;
                 self.manager.set_settings(self.settings.clone());
             }
+            Message::IncomingToggled(incoming) => {
+                self.settings.torrent_incoming = incoming;
+                self.manager.set_settings(self.settings.clone());
+            }
             Message::DarkToggled(dark) => {
                 self.settings.dark = dark;
                 self.manager.set_settings(self.settings.clone());
@@ -1112,6 +1174,10 @@ impl App {
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::Browsers => {
+                self.browsers = None;
+                self.dialog = Some(Dialog::Browsers);
+            }
             Action::Customize => self.dialog = Some(Dialog::Customize),
             Action::Queues => self.dialog = Some(Dialog::Queues),
             Action::MoveTo(queue) => self.manager.move_to_queue(self.selected?, queue),
@@ -1259,6 +1325,7 @@ impl App {
                 Dialog::Customize => self.customize_dialog(t),
                 Dialog::Grab => self.grab_dialog(t),
                 Dialog::Queues => self.queues_dialog(t),
+                Dialog::Browsers => self.browsers_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -1331,7 +1398,11 @@ impl App {
                     sort(t.sort_status, Sort::Status),
                 ]
             }
-            Menu::Help => vec![entry(t.about, Action::About)],
+            Menu::Help => vec![
+                entry(t.browsers_menu, Action::Browsers),
+                None,
+                entry(t.about, Action::About),
+            ],
         }
     }
 
@@ -1768,6 +1839,40 @@ impl App {
             .into()
     }
 
+    fn browsers_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let mut content = column![
+            text(t.browsers_title).size(16),
+            text(t.browsers_text).size(13),
+        ]
+        .spacing(12);
+        content = match &self.browsers {
+            None => content,
+            Some(Ok(())) => content.push(text(t.browsers_done).size(13).style(text::success)),
+            Some(Err(error)) => content.push(
+                text(format!("{}: {error}", t.browsers_failed))
+                    .size(13)
+                    .style(text::danger),
+            ),
+        };
+        let mut buttons = row![
+            button(text(t.browsers_connect).size(13))
+                .on_press(Message::ConnectBrowsers)
+                .padding([6, 16]),
+        ]
+        .spacing(8);
+        if extension_folder().is_some() {
+            buttons = buttons.push(
+                button(text(t.browsers_folder).size(13))
+                    .on_press(Message::OpenExtensionFolder)
+                    .style(button::secondary)
+                    .padding([6, 16]),
+            );
+        }
+        content
+            .push(buttons.push(space::horizontal()).push(close_button(t)))
+            .into()
+    }
+
     fn queues_dialog(&self, t: &'static Text) -> Element<'_, Message> {
         let title = |content: &'static str| text(content).size(12).style(text::secondary);
         let header = row![
@@ -1990,6 +2095,10 @@ impl App {
                 .label(t.sort_by_type)
                 .text_size(13)
                 .on_toggle(Message::SortToggled),
+            checkbox(self.settings.torrent_incoming)
+                .label(t.torrent_incoming)
+                .text_size(13)
+                .on_toggle(Message::IncomingToggled),
             checkbox(self.settings.dark)
                 .label(t.dark_theme)
                 .text_size(13)

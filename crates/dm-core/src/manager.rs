@@ -88,6 +88,9 @@ pub struct Settings {
     /// 0 for none.
     #[serde(default)]
     pub upload_limit: u64,
+    /// BitTorrent: accept connections from other peers, which opens a port.
+    #[serde(default)]
+    pub torrent_incoming: bool,
 }
 
 /// A named queue: its downloads run side by side up to its own limit, and
@@ -135,6 +138,7 @@ impl Settings {
             toggled: Vec::new(),
             queues: Vec::new(),
             upload_limit: 0,
+            torrent_incoming: false,
         }
     }
 
@@ -848,6 +852,7 @@ impl Shared {
             let cancel = CancellationToken::new();
             let connections = inner.settings.connections;
             let upload_limit = inner.settings.upload_limit;
+            let incoming = inner.settings.torrent_incoming;
             let entry = &mut inner.entries[index];
             entry.status = Status::Running;
             entry.error = None;
@@ -864,6 +869,8 @@ impl Shared {
             opts.limiter = Some(self.limiter.clone());
             opts.only_files = entry.request.only_files.clone();
             opts.upload_limit = upload_limit;
+            // Any free port, on every address of the machine.
+            opts.torrent_listen = incoming.then(|| (std::net::Ipv6Addr::UNSPECIFIED, 0).into());
 
             let id = entry.id;
             inner.persist(&inner.entries[index]);

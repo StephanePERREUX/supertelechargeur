@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions, Session,
+    SessionOptions,
 };
 use reqwest::Client;
 use tokio::fs;
@@ -85,7 +86,7 @@ fn failed(error: impl std::fmt::Display) -> Error {
 }
 
 /// A session for one download: nothing is remembered between runs (the
-/// queue does that) and no port is opened for incoming connections.
+/// queue does that).
 async fn session(opts: &DownloadOptions) -> Result<Arc<Session>> {
     fs::create_dir_all(&opts.dir).await?;
     let limit = |bytes: u64| NonZeroU32::new(bytes.min(u32::MAX as u64) as u32);
@@ -98,7 +99,11 @@ async fn session(opts: &DownloadOptions) -> Result<Arc<Session>> {
         disable_local_service_discovery: !opts.torrent_discovery,
         persistence: None,
         fastresume: false,
-        listen: None,
+        listen: opts.torrent_listen.map(|address| ListenerOptions {
+            listen_addr: address,
+            enable_upnp_port_forwarding: address.ip().is_unspecified(),
+            ..ListenerOptions::default()
+        }),
         ratelimits: LimitsConfig {
             download_bps: limit(opts.limiter.as_ref().map_or(0, |limiter| limiter.rate())),
             upload_bps: limit(opts.upload_limit),
