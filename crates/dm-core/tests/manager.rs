@@ -372,3 +372,52 @@ async fn downloads_are_sorted_into_folders_by_type() {
     );
     assert!(paths.iter().all(|path| path.is_file()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_runs_on_each_finished_download() {
+    let data = payload(3000);
+    let server = serve(data.clone(), Config::default()).await;
+    let (db, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let manager = open(db.path(), dir.path(), 1);
+    let copy = dir.path().join("copy of it.bin");
+    let mut settings = manager.settings();
+    settings.on_complete = if cfg!(windows) {
+        format!(r#"cmd /C copy /Y {{file}} "{}""#, copy.display())
+    } else {
+        format!(r#"cp {{file}} "{}""#, copy.display())
+    };
+    manager.set_settings(settings.clone());
+
+    manager
+        .add(request(server.url("data.bin"), dir.path()))
+        .unwrap();
+    let list = wait_until(&manager, |_| {}, |list| list[0].status == Status::Completed).await;
+    assert_eq!(list[0].error, None);
+    for _ in 0..100 {
+        if std::fs::read(&copy).is_ok_and(|bytes| bytes == *data) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        std::fs::read(&copy).unwrap() == *data,
+        "the command did not run"
+    );
+
+    // A command that cannot start is reported, and the download still counts.
+    settings.on_complete = "no-such-program-anywhere --flag".into();
+    manager.set_settings(settings);
+    manager
+        .add(request(server.url("other.bin"), dir.path()))
+        .unwrap();
+    let list = wait_until(&manager, |_| {}, |list| list[1].status == Status::Completed).await;
+    assert!(
+        list[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("command")),
+        "{:?}",
+        list[1].error
+    );
+    assert!(list[1].path.as_ref().unwrap().is_file());
+}

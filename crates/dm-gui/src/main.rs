@@ -29,6 +29,176 @@ const SIZE_WIDTH: f32 = 90.0;
 const STATUS_WIDTH: f32 = 110.0;
 const TIME_WIDTH: f32 = 120.0;
 const RATE_WIDTH: f32 = 110.0;
+const URL_WIDTH: f32 = 220.0;
+
+/// Setting key for the text under the toolbar icons.
+const TOOL_LABELS: &str = "tool.labels";
+/// Dropped files larger than this are not searched for links.
+const MAX_DROPPED_FILE: u64 = 1024 * 1024;
+
+/// A column of the table, after the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Size,
+    Status,
+    TimeLeft,
+    Rate,
+    Url,
+}
+
+impl Column {
+    const ALL: [Column; 5] = [
+        Column::Size,
+        Column::Status,
+        Column::TimeLeft,
+        Column::Rate,
+        Column::Url,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Column::Size => "col.size",
+            Column::Status => "col.status",
+            Column::TimeLeft => "col.time",
+            Column::Rate => "col.rate",
+            Column::Url => "col.url",
+        }
+    }
+
+    fn label(self, t: &Text) -> &'static str {
+        match self {
+            Column::Size => t.col_size,
+            Column::Status => t.col_status,
+            Column::TimeLeft => t.col_time_left,
+            Column::Rate => t.col_rate,
+            Column::Url => t.col_url,
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Column::Size => SIZE_WIDTH,
+            Column::Status => STATUS_WIDTH,
+            Column::TimeLeft => TIME_WIDTH,
+            Column::Rate => RATE_WIDTH,
+            Column::Url => URL_WIDTH,
+        }
+    }
+
+    fn cell(self, item: &DownloadInfo, t: &Text) -> String {
+        match self {
+            Column::Size => item
+                .total
+                .map(|total| format_bytes(total, &t.units))
+                .unwrap_or_default(),
+            Column::Status => status_cell(item, t),
+            Column::TimeLeft => time_left_cell(item),
+            Column::Rate => rate_cell(item, t),
+            Column::Url => item.url.clone(),
+        }
+    }
+}
+
+/// A button of the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    AddUrl,
+    Resume,
+    Stop,
+    StopAll,
+    Delete,
+    DeleteCompleted,
+    Options,
+}
+
+impl Tool {
+    const ALL: [Tool; 7] = [
+        Tool::AddUrl,
+        Tool::Resume,
+        Tool::Stop,
+        Tool::StopAll,
+        Tool::Delete,
+        Tool::DeleteCompleted,
+        Tool::Options,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Tool::AddUrl => "tool.add",
+            Tool::Resume => "tool.resume",
+            Tool::Stop => "tool.stop",
+            Tool::StopAll => "tool.stop_all",
+            Tool::Delete => "tool.delete",
+            Tool::DeleteCompleted => "tool.delete_completed",
+            Tool::Options => "tool.options",
+        }
+    }
+
+    fn label(self, t: &Text) -> &'static str {
+        match self {
+            Tool::AddUrl => t.add_url,
+            Tool::Resume => t.resume,
+            Tool::Stop => t.stop,
+            Tool::StopAll => t.stop_all,
+            Tool::Delete => t.delete,
+            Tool::DeleteCompleted => t.delete_completed_short,
+            Tool::Options => t.options,
+        }
+    }
+
+    fn icon(self) -> svg::Handle {
+        match self {
+            Tool::AddUrl => icons::add(),
+            Tool::Resume => icons::resume(),
+            Tool::Stop => icons::stop(),
+            Tool::StopAll => icons::stop_all(),
+            Tool::Delete => icons::delete(),
+            Tool::DeleteCompleted => icons::delete_completed(),
+            Tool::Options => icons::options(),
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Tool::AddUrl => Action::AddUrl,
+            Tool::Resume => Action::Resume,
+            Tool::Stop => Action::Stop,
+            Tool::StopAll => Action::StopAll,
+            Tool::Delete => Action::Delete,
+            Tool::DeleteCompleted => Action::DeleteCompleted,
+            Tool::Options => Action::Options,
+        }
+    }
+}
+
+/// Whether an interface element shows unless the user said otherwise.
+fn shown_by_default(key: &str) -> bool {
+    key != Column::Url.key()
+}
+
+/// The links found in the text of a dropped file: an Internet shortcut
+/// (.url, .webloc, .desktop) or a plain list of addresses.
+fn links_in(content: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut rest = content;
+    while let Some(start) = ["http://", "https://", "ftp://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c.is_control() || "\"'<>".contains(c))
+            .unwrap_or(tail.len());
+        // Shortcuts written as XML escape the ampersands of an address.
+        let link = tail[..end].replace("&amp;", "&");
+        if is_link(&link) && !link.ends_with("://") && !links.contains(&link) {
+            links.push(link);
+        }
+        rest = &tail[end.max(1)..];
+    }
+    links
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -188,6 +358,7 @@ enum Dialog {
     About,
     /// A video needs ffmpeg: offer to install it.
     Ffmpeg,
+    Customize,
 }
 
 /// What a menu entry or a toolbar button does.
@@ -205,6 +376,7 @@ enum Action {
     Options,
     ToggleCategories,
     Sort(Sort),
+    Customize,
     About,
 }
 
@@ -236,6 +408,10 @@ enum Message {
     ScheduleStart(Hour),
     ScheduleStop(Hour),
     ProxyChanged(String),
+    CommandChanged(String),
+    /// Show or hide a column or a toolbar element.
+    Show(&'static str, bool),
+    FileDropped(PathBuf),
     InstallFfmpeg,
     FfmpegInstalled(bool),
 }
@@ -375,7 +551,48 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(REFRESH).map(|_| Message::Tick)
+        let dropped = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
+            _ => None,
+        });
+        Subscription::batch([iced::time::every(REFRESH).map(|_| Message::Tick), dropped])
+    }
+
+    fn shown(&self, key: &str) -> bool {
+        shown_by_default(key) != self.settings.toggled.iter().any(|toggled| toggled == key)
+    }
+
+    /// A file was dropped on the window: download the links it holds. One
+    /// link goes through the usual dialog, several are queued at once.
+    fn dropped(&mut self, path: &std::path::Path) {
+        let t = self.language.text();
+        let small =
+            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DROPPED_FILE);
+        let content = small.then(|| std::fs::read(path).ok()).flatten();
+        let links = links_in(&String::from_utf8_lossy(&content.unwrap_or_default()));
+        self.error = None;
+        match links.as_slice() {
+            [] => self.error = Some(t.no_link_in_file.into()),
+            [link] => {
+                self.url = link.clone();
+                self.dialog = Some(Dialog::Add);
+            }
+            links => {
+                for link in links {
+                    let request = NewDownload {
+                        url: link.clone(),
+                        dir: self.settings.download_dir.clone(),
+                        ..NewDownload::default()
+                    };
+                    match self.manager.add(request) {
+                        Ok(id) => self.selected = Some(id),
+                        Err(error) => self.error = Some(format!("{}: {error}", t.cannot_add)),
+                    }
+                }
+            }
+        }
     }
 
     fn selected_item(&self) -> Option<&DownloadInfo> {
@@ -446,6 +663,22 @@ impl App {
                 self.language = language;
                 self.settings.language = language.code().to_owned();
                 self.manager.set_settings(self.settings.clone());
+            }
+            Message::CommandChanged(command) => {
+                self.settings.on_complete = command;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::Show(key, show) => {
+                self.settings.toggled.retain(|toggled| toggled != key);
+                if show != shown_by_default(key) {
+                    self.settings.toggled.push(key.to_owned());
+                }
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::FileDropped(path) => {
+                if self.dialog.is_none() {
+                    self.dropped(&path);
+                }
             }
             Message::ProxyChanged(proxy) => {
                 self.settings.proxy = proxy.trim().to_owned();
@@ -552,6 +785,7 @@ impl App {
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::Customize => self.dialog = Some(Dialog::Customize),
             Action::Exit => return Some(iced::exit()),
             Action::Resume => self.manager.resume(self.selected?),
             Action::Stop => self.manager.pause(self.selected?),
@@ -659,15 +893,14 @@ impl App {
         }
         body = body.push(self.table(t));
 
-        let page = column![
-            self.menu_bar(t),
-            rule::horizontal(1),
-            self.toolbar(t),
-            rule::horizontal(1),
-            body,
-            rule::horizontal(1),
-            self.status_bar(t),
-        ];
+        let mut page = column![self.menu_bar(t), rule::horizontal(1)];
+        if Tool::ALL.into_iter().any(|tool| self.shown(tool.key())) {
+            page = page.push(self.toolbar(t)).push(rule::horizontal(1));
+        }
+        let page = page
+            .push(body)
+            .push(rule::horizontal(1))
+            .push(self.status_bar(t));
 
         let mut layers = stack![page];
         if let Some(menu) = self.menu {
@@ -679,6 +912,7 @@ impl App {
                 Dialog::Options => self.options_dialog(t),
                 Dialog::About => about_dialog(t),
                 Dialog::Ffmpeg => self.ffmpeg_dialog(t),
+                Dialog::Customize => self.customize_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -738,6 +972,7 @@ impl App {
                 let sort = |label, sort| choice(label, self.sort == sort, Action::Sort(sort));
                 vec![
                     entry(toggle, Action::ToggleCategories),
+                    entry(t.customize, Action::Customize),
                     None,
                     sort(t.sort_added, Sort::Added),
                     sort(t.sort_name, Sort::Name),
@@ -783,40 +1018,67 @@ impl App {
     }
 
     fn toolbar(&self, t: &'static Text) -> Element<'_, Message> {
-        let tool = |icon: svg::Handle, label: &'static str, action: Action| {
-            let enabled = self.is_enabled(action);
-            let icon = svg(icon)
-                .width(30)
-                .height(30)
-                .opacity(if enabled { 1.0_f32 } else { 0.3 });
-            button(
-                column![icon, text(label).size(12)]
-                    .spacing(4)
-                    .align_x(Center),
-            )
-            .on_press_maybe(enabled.then_some(Message::Do(action)))
-            .style(flat_button(false))
-            .padding([6, 12])
+        let labels = self.shown(TOOL_LABELS);
+        let tools = Tool::ALL
+            .into_iter()
+            .filter(|tool| self.shown(tool.key()))
+            .map(|tool| {
+                let enabled = self.is_enabled(tool.action());
+                let icon = svg(tool.icon()).width(30).height(30).opacity(if enabled {
+                    1.0_f32
+                } else {
+                    0.3
+                });
+                let face: Element<'_, Message> = if labels {
+                    column![icon, text(tool.label(t)).size(12)]
+                        .spacing(4)
+                        .align_x(Center)
+                        .into()
+                } else {
+                    icon.into()
+                };
+                button(face)
+                    .on_press_maybe(enabled.then_some(Message::Do(tool.action())))
+                    .style(flat_button(false))
+                    .padding([6, 12])
+                    .into()
+            });
+        container(row(tools).spacing(2))
+            .padding([4, 6])
+            .width(Fill)
+            .style(bar_style)
+            .into()
+    }
+
+    fn customize_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let tick = |label: &'static str, key: &'static str| -> Element<'_, Message> {
+            checkbox(self.shown(key))
+                .label(label)
+                .text_size(13)
+                .on_toggle(move |show| Message::Show(key, show))
+                .into()
         };
-        container(
+        let columns = Column::ALL.map(|column| tick(column.label(t), column.key()));
+        let tools = Tool::ALL.map(|tool| tick(tool.label(t), tool.key()));
+        column![
+            text(t.customize_title).size(16),
             row![
-                tool(icons::add(), t.add_url, Action::AddUrl),
-                tool(icons::resume(), t.resume, Action::Resume),
-                tool(icons::stop(), t.stop, Action::Stop),
-                tool(icons::stop_all(), t.stop_all, Action::StopAll),
-                tool(icons::delete(), t.delete, Action::Delete),
-                tool(
-                    icons::delete_completed(),
-                    t.delete_completed_short,
-                    Action::DeleteCompleted
-                ),
-                tool(icons::options(), t.options, Action::Options),
+                column![text(t.columns).size(13), column(columns).spacing(6)]
+                    .spacing(10)
+                    .width(Fill),
+                column![
+                    text(t.toolbar).size(13),
+                    column(tools).spacing(6),
+                    rule::horizontal(1),
+                    tick(t.tool_labels, TOOL_LABELS),
+                ]
+                .spacing(10)
+                .width(Fill),
             ]
-            .spacing(2),
-        )
-        .padding([4, 6])
-        .width(Fill)
-        .style(bar_style)
+            .spacing(20),
+            row![space::horizontal(), close_button(t)],
+        ]
+        .spacing(14)
         .into()
     }
 
@@ -842,31 +1104,27 @@ impl App {
     }
 
     fn table(&self, t: &'static Text) -> Element<'_, Message> {
-        let header = container(table_row(
-            t.col_name.to_owned(),
-            [
-                t.col_size.to_owned(),
-                t.col_status.to_owned(),
-                t.col_time_left.to_owned(),
-                t.col_rate.to_owned(),
-            ],
-        ))
-        .padding([5, 8])
-        .style(bar_style);
+        let columns: Vec<Column> = Column::ALL
+            .into_iter()
+            .filter(|column| self.shown(column.key()))
+            .collect();
+        let titles = columns
+            .iter()
+            .map(|column| (column.label(t).to_owned(), column.width()))
+            .collect();
+        let header = container(table_row(t.col_name.to_owned(), titles))
+            .padding([5, 8])
+            .style(bar_style);
 
         let items = self.visible();
         let rows: Element<'_, Message> = if items.is_empty() {
             center(text(t.empty).size(13).style(text::secondary)).into()
         } else {
             let rows = items.into_iter().map(|item| {
-                let cells = [
-                    item.total
-                        .map(|total| format_bytes(total, &t.units))
-                        .unwrap_or_default(),
-                    status_cell(item, t),
-                    time_left_cell(item),
-                    rate_cell(item, t),
-                ];
+                let cells = columns
+                    .iter()
+                    .map(|column| (column.cell(item, t), column.width()))
+                    .collect();
                 button(table_row(item.name.clone(), cells))
                     .on_press(Message::Select(item.id))
                     .style(flat_button(self.selected == Some(item.id)))
@@ -886,7 +1144,7 @@ impl App {
         // selected download failed; otherwise a summary.
         let failure = self
             .selected_item()
-            .filter(|item| item.status == Status::Failed)
+            .filter(|item| matches!(item.status, Status::Failed | Status::Completed))
             .and_then(|item| item.error.as_deref());
         let problem = match self.dialog {
             None => self.error.as_deref().or(failure),
@@ -1056,6 +1314,13 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
+            text(t.on_complete).size(13),
+            text_input(
+                &format!("\"program\" {}", dm_core::FILE_PLACEHOLDER),
+                &self.settings.on_complete
+            )
+            .on_input(Message::CommandChanged)
+            .size(13),
             row![
                 label(t.proxy),
                 text_input(t.proxy_hint, &self.settings.proxy)
@@ -1134,15 +1399,12 @@ fn modal<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
 }
 
 /// One line of the table, header included, so the columns always line up.
-fn table_row<'a>(name: String, cells: [String; 4]) -> Element<'a, Message> {
-    let widths = [SIZE_WIDTH, STATUS_WIDTH, TIME_WIDTH, RATE_WIDTH];
-    let name = container(text(name).size(13).wrapping(text::Wrapping::None))
-        .width(Fill)
-        .clip(true);
+fn table_row<'a>(name: String, cells: Vec<(String, f32)>) -> Element<'a, Message> {
+    let cell = |content: String| text(content).size(13).wrapping(text::Wrapping::None);
+    let name = container(cell(name)).width(Fill).clip(true);
     let cells = cells
         .into_iter()
-        .zip(widths)
-        .map(|(cell, width)| text(cell).size(13).width(width).into());
+        .map(|(content, width)| container(cell(content)).width(width).clip(true).into());
     row![name].extend(cells).spacing(8).into()
 }
 
@@ -1279,6 +1541,29 @@ mod tests {
         assert!(!is_link("file:///etc/passwd"));
         assert_eq!(Hour::of(22 * 60).to_string(), "22:00");
         assert_eq!(Hour::ALL[23].minutes(), 23 * 60);
+    }
+
+    #[test]
+    fn finds_links_in_dropped_files() {
+        let shortcut = "[InternetShortcut]\r\nURL=https://example.org/a.zip\r\nIconIndex=0\r\n";
+        assert_eq!(links_in(shortcut), ["https://example.org/a.zip"]);
+        let webloc = "<plist><dict><key>URL</key><string>http://x.org/f.iso?a=1&amp;b=2</string></dict></plist>";
+        assert_eq!(links_in(webloc), ["http://x.org/f.iso?a=1&b=2"]);
+        let list = "first: https://a.org/1.bin\nftp://b.org/2.bin \"https://a.org/1.bin\"\nnothing here\nhttps://";
+        assert_eq!(links_in(list), ["https://a.org/1.bin", "ftp://b.org/2.bin"]);
+        assert!(links_in("no link, binary \0 junk").is_empty());
+    }
+
+    #[test]
+    fn interface_elements_have_distinct_keys() {
+        let mut keys: Vec<&str> = Column::ALL.map(Column::key).to_vec();
+        keys.extend(Tool::ALL.map(Tool::key));
+        keys.push(TOOL_LABELS);
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), count);
+        assert!(!shown_by_default(Column::Url.key()) && shown_by_default(Tool::AddUrl.key()));
     }
 
     #[test]

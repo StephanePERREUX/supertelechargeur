@@ -71,6 +71,14 @@ pub struct Settings {
     /// Save videos, music, documents... each in a folder of their own.
     #[serde(default)]
     pub sort_by_type: bool,
+    /// Command started for every finished download; `{file}` stands for the
+    /// file. Empty for none.
+    #[serde(default)]
+    pub on_complete: String,
+    /// Interface elements (columns, toolbar buttons) switched away from
+    /// their default visibility. Opaque to the queue.
+    #[serde(default)]
+    pub toggled: Vec<String>,
 }
 
 /// A daily time window, in minutes since midnight. A window whose stop is
@@ -103,6 +111,8 @@ impl Settings {
             dark: false,
             proxy: String::new(),
             sort_by_type: false,
+            on_complete: String::new(),
+            toggled: Vec::new(),
         }
     }
 }
@@ -722,12 +732,17 @@ impl Shared {
             let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
                 return;
             };
+            let on_complete = inner.settings.on_complete.clone();
             let entry = &mut inner.entries[index];
             entry.sync_with_task();
             entry.task = None;
             match result {
                 Ok(path) => {
                     entry.status = Status::Completed;
+                    // The file is there whatever becomes of the command.
+                    entry.error = crate::command::run(&on_complete, &path)
+                        .err()
+                        .map(|e| format!("downloaded, but the command could not be started: {e}"));
                     entry.path = Some(path);
                 }
                 // Paused, removed or shutting down: the status already says which.

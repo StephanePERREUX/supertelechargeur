@@ -3,6 +3,7 @@
 //! persistent queue running several downloads at once. Front-ends (CLI, GUI,
 //! browser bridge) only talk to this crate.
 
+mod command;
 mod dash;
 mod engine;
 mod ffmpeg;
@@ -13,6 +14,7 @@ mod kind;
 mod limiter;
 mod manager;
 
+pub use command::FILE_PLACEHOLDER;
 pub use engine::{
     DownloadOptions, Error, Progress, Result, client_with_proxy, default_client, download,
     is_ffmpeg_missing,
