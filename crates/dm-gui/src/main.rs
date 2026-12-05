@@ -2879,7 +2879,7 @@ mod tests {
     fn options_are_changed_by_clicking_and_typing() {
         let mut ui = Session::new();
         ui.click("Options");
-        ui.click("BitTorrent: keep sharing after the download");
+        ui.click("BitTorrent: keep sharing when done");
         ui.click("BitTorrent: accept incoming connections");
         ui.click("Dark theme");
         let settings = ui.app.manager.settings();
