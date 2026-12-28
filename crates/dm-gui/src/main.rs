@@ -14,8 +14,8 @@ use dm_core::{
     TorrentFile,
 };
 use iced::widget::{
-    button, center, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, space, stack, svg, text, text_input,
+    button, center, checkbox, column, container, mouse_area, opaque, pick_list, responsive, row,
+    rule, scrollable, space, stack, svg, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Padding, Subscription, Task, Theme};
 
@@ -417,6 +417,8 @@ enum Dialog {
     Update,
     /// An archive has just finished: offer to unpack it.
     Extract,
+    /// The details of the selected download.
+    Properties,
 }
 
 /// Where the search for a newer version stands.
@@ -456,6 +458,7 @@ enum Action {
     Browsers,
     CheckUpdates,
     About,
+    Properties,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +467,10 @@ enum Message {
     /// Open that menu, or close it if it is the open one.
     ToggleMenu(Menu),
     CloseMenu,
+    /// The mouse moved: where, in the window.
+    Cursor(iced::Point),
+    /// Right click on that download: open its menu at the pointer.
+    ContextMenu(i64),
     Do(Action),
     Select(i64),
     Filter(Category),
@@ -670,6 +677,9 @@ struct App {
     sort: Sort,
     show_categories: bool,
     menu: Option<Menu>,
+    /// Where the right-click menu of the selected download is open.
+    context: Option<iced::Point>,
+    cursor: iced::Point,
     dialog: Option<Dialog>,
     url: String,
     sha256: String,
@@ -735,6 +745,8 @@ impl App {
             sort: Sort::Added,
             show_categories: true,
             menu: None,
+            context: None,
+            cursor: iced::Point::ORIGIN,
             dialog: None,
             url: String::new(),
             sha256: String::new(),
@@ -878,7 +890,9 @@ impl App {
                 matches!(selected, Some(Status::Running | Status::Queued))
                     || self.selected_item().is_some_and(sharing)
             }
-            Action::Delete | Action::OpenFolder | Action::MoveTo(_) => selected.is_some(),
+            Action::Delete | Action::OpenFolder | Action::Properties | Action::MoveTo(_) => {
+                selected.is_some()
+            }
             Action::Extract => {
                 !self.extracting && self.selected_item().is_some_and(is_finished_archive)
             }
@@ -892,6 +906,11 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Only remembered: nothing else needs refreshing on every movement.
+        if let Message::Cursor(point) = message {
+            self.cursor = point;
+            return Task::none();
+        }
         let t = self.language.text();
         match message {
             // Downloads sent by the browser extension arrive through the database.
@@ -901,11 +920,21 @@ impl App {
                 self.manager.poll_external();
             }
             Message::ToggleMenu(menu) => {
+                self.context = None;
                 self.menu = (self.menu != Some(menu)).then_some(menu);
             }
-            Message::CloseMenu => self.menu = None,
+            Message::CloseMenu => {
+                self.menu = None;
+                self.context = None;
+            }
+            Message::ContextMenu(id) => {
+                self.selected = Some(id);
+                self.menu = None;
+                self.context = Some(self.cursor);
+            }
             Message::Do(action) => {
                 self.menu = None;
+                self.context = None;
                 if let Some(task) = self.perform(action) {
                     return task;
                 }
@@ -1347,7 +1376,7 @@ impl App {
                 self.settings.download_dir = folder;
                 self.manager.set_settings(self.settings.clone());
             }
-            Message::FolderPicked(None) => {}
+            Message::FolderPicked(None) | Message::Cursor(_) => {}
         }
         self.items = self.manager.list();
         // An archive that has just finished: offer once to unpack it.
@@ -1390,6 +1419,7 @@ impl App {
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::Properties => self.dialog = Some(Dialog::Properties),
             Action::CheckUpdates => {
                 self.dialog = Some(Dialog::Update);
                 if !matches!(self.update, UpdateState::Downloading(..)) {
@@ -1551,9 +1581,12 @@ impl App {
             .push(rule::horizontal(1))
             .push(self.status_bar(t));
 
-        let mut layers = stack![page];
+        let mut layers = stack![mouse_area(page).on_move(Message::Cursor)];
         if let Some(menu) = self.menu {
             layers = layers.push(self.menu_overlay(menu, t));
+        }
+        if let Some(at) = self.context {
+            layers = layers.push(self.context_overlay(at, t));
         }
         if let Some(dialog) = self.dialog {
             let content = match dialog {
@@ -1567,6 +1600,7 @@ impl App {
                 Dialog::Browsers => self.browsers_dialog(t),
                 Dialog::Update => self.update_dialog(t),
                 Dialog::Extract => self.extract_dialog(t),
+                Dialog::Properties => self.properties_dialog(t),
             };
             layers = layers.push(modal(content));
         }
@@ -1672,22 +1706,7 @@ impl App {
     }
 
     fn menu_overlay(&self, menu: Menu, t: &'static Text) -> Element<'_, Message> {
-        let entries = self
-            .menu_entries(menu, t)
-            .into_iter()
-            .map(|entry| match entry {
-                None => container(rule::horizontal(1)).padding([4, 0]).into(),
-                Some((label, action)) => button(text(label).size(13))
-                    .on_press_maybe(self.is_enabled(action).then_some(Message::Do(action)))
-                    .style(flat_button(false))
-                    .padding([5, 12])
-                    .width(Fill)
-                    .into(),
-            });
-        let panel = container(column(entries))
-            .width(MENU_WIDTH)
-            .padding(4)
-            .style(panel_style);
+        let panel = menu_panel(&self.enabled_entries(self.menu_entries(menu, t)));
         let left = Menu::ALL
             .into_iter()
             .take_while(|before| *before != menu)
@@ -1702,6 +1721,117 @@ impl App {
         mouse_area(container(panel).padding(offset).width(Fill).height(Fill))
             .on_press(Message::CloseMenu)
             .into()
+    }
+
+    /// What the right-click menu of a download offers.
+    fn context_entries(&self, t: &'static Text) -> Vec<Option<(String, Action)>> {
+        let entry = |label: &str, action| Some((label.to_owned(), action));
+        vec![
+            entry(t.resume, Action::Resume),
+            entry(t.stop, Action::Stop),
+            entry(t.stop_all, Action::StopAll),
+            None,
+            entry(t.delete, Action::Delete),
+            entry(t.delete_completed, Action::DeleteCompleted),
+        ]
+        .into_iter()
+        .chain(self.move_entries(t))
+        .chain([
+            None,
+            entry(t.open_folder, Action::OpenFolder),
+            entry(t.extract, Action::Extract),
+            None,
+            entry(t.properties, Action::Properties),
+        ])
+        .collect()
+    }
+
+    fn enabled_entries(
+        &self,
+        entries: Vec<Option<(String, Action)>>,
+    ) -> Vec<Option<(String, Action, bool)>> {
+        entries
+            .into_iter()
+            .map(|entry| entry.map(|(label, action)| (label, action, self.is_enabled(action))))
+            .collect()
+    }
+
+    /// The right-click menu, opened at the pointer but kept inside the window.
+    fn context_overlay(&self, at: iced::Point, t: &'static Text) -> Element<'_, Message> {
+        let entries = self.enabled_entries(self.context_entries(t));
+        let height = entries
+            .iter()
+            .map(|entry| if entry.is_some() { 30.0 } else { 9.0 })
+            .sum::<f32>()
+            + 8.0;
+        let menu = responsive(move |size| {
+            let offset = Padding {
+                top: at.y.min((size.height - height).max(0.0)),
+                left: at.x.min((size.width - MENU_WIDTH).max(0.0)),
+                ..Padding::ZERO
+            };
+            container(menu_panel(&entries))
+                .padding(offset)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        });
+        // A click anywhere else closes it.
+        mouse_area(menu)
+            .on_press(Message::CloseMenu)
+            .on_right_press(Message::CloseMenu)
+            .into()
+    }
+
+    fn properties_dialog(&self, t: &'static Text) -> Element<'_, Message> {
+        let mut details = column![].spacing(6);
+        if let Some(item) = self.selected_item() {
+            let queue = self
+                .queue_choices(t)
+                .into_iter()
+                .find(|choice| choice.id == self.settings.queue_of(item.queue))
+                .map(|choice| choice.name)
+                .unwrap_or_default();
+            let category = FileKind::of(&item.name)
+                .and_then(|kind| {
+                    Category::TREE
+                        .into_iter()
+                        .find(|(category, _)| category.kind() == Some(kind))
+                })
+                .map(|(category, _)| category.label(t))
+                .unwrap_or(t.cat_all);
+            let size = item
+                .total
+                .map(|total| format_bytes(total, &t.units))
+                .unwrap_or_default();
+            let saved = item.path.as_ref().map(|path| path.display().to_string());
+            let lines = [
+                (t.col_name, item.name.clone()),
+                (t.col_url, item.url.clone()),
+                (t.prop_folder, item.dir.display().to_string()),
+                (t.prop_saved_as, saved.unwrap_or_default()),
+                (t.prop_category, category.to_owned()),
+                (t.queue, queue),
+                (t.col_size, size),
+                (t.col_status, status_cell(item, t)),
+            ];
+            for (label, value) in lines {
+                details = details.push(
+                    row![
+                        text(label).size(13).style(text::secondary).width(110),
+                        text(value).size(13).width(Fill),
+                    ]
+                    .spacing(8),
+                );
+            }
+        }
+        column![
+            text(t.properties).size(16),
+            details,
+            row![space::horizontal(), close_button(t)],
+        ]
+        .spacing(12)
+        .into()
     }
 
     fn toolbar(&self, t: &'static Text) -> Element<'_, Message> {
@@ -1917,11 +2047,13 @@ impl App {
                     .iter()
                     .map(|column| (column.cell(item, t), column.width()))
                     .collect();
-                button(table_row(item.name.clone(), cells))
+                let line = button(table_row(item.name.clone(), cells))
                     .on_press(Message::Select(item.id))
                     .style(flat_button(self.selected == Some(item.id)))
                     .padding([4, 8])
-                    .width(Fill)
+                    .width(Fill);
+                mouse_area(line)
+                    .on_right_press(Message::ContextMenu(item.id))
                     .into()
             });
             scrollable(column(rows)).height(Fill).into()
@@ -2549,6 +2681,24 @@ async fn fetch_installer(
     .map_err(|error| error.to_string())
 }
 
+/// A list of commands, the ones that cannot run now greyed out.
+fn menu_panel(entries: &[Option<(String, Action, bool)>]) -> Element<'static, Message> {
+    let entries = entries.iter().map(|entry| match entry {
+        None => container(rule::horizontal(1)).padding([4, 0]).into(),
+        Some((label, action, enabled)) => button(text(label.clone()).size(13))
+            .on_press_maybe(enabled.then_some(Message::Do(*action)))
+            .style(flat_button(false))
+            .padding([5, 12])
+            .width(Fill)
+            .into(),
+    });
+    container(column(entries))
+        .width(MENU_WIDTH)
+        .padding(4)
+        .style(panel_style)
+        .into()
+}
+
 fn about_dialog(t: &'static Text) -> Element<'static, Message> {
     column![
         text(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))).size(16),
@@ -3049,6 +3199,28 @@ mod tests {
 
         ui.click("Close");
         assert!(!ui.shows("Dark theme"));
+    }
+
+    #[test]
+    fn a_right_click_opens_the_menu_of_the_download_and_properties_shows_it() {
+        let mut ui = Session::new();
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/file.zip");
+        ui.click("OK");
+        let id = ui.list()[0].id;
+
+        let _ = ui
+            .app
+            .update(Message::Cursor(iced::Point::new(120.0, 90.0)));
+        let _ = ui.app.update(Message::ContextMenu(id));
+        assert_eq!(ui.app.context, Some(iced::Point::new(120.0, 90.0)));
+        assert!(ui.shows("Properties"));
+        ui.click("Properties");
+        assert_eq!(ui.app.context, None, "the menu stayed open");
+        assert!(ui.shows("Saved as"));
+        assert!(ui.shows("http://127.0.0.1:9/file.zip"));
+        ui.click("Close");
+        assert!(!ui.shows("Saved as"));
     }
 
     #[test]
