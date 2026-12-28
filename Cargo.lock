@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "dm-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "dm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "cbc",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "dm-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dm-core",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "dm-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "dm-core",
