@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::{self, DownloadOptions, Error, Progress, Result, State};
 use crate::filename;
+use crate::tool::Tool;
 use crate::{ffmpeg, hls};
 
 pub(crate) fn is_manifest(url: &str, content_type: Option<&str>) -> bool {
@@ -56,7 +57,7 @@ pub(crate) async fn download(
     progress: &Arc<Progress>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
-    let ffmpeg = ffmpeg::locate().await?;
+    let ffmpeg = Tool::Ffmpeg.locate().await?;
     let url = Url::parse(&opts.url).map_err(|e| Error::Stream(e.to_string()))?;
     let fetcher = hls::Fetcher::new(client, opts, cancel);
     let manifest = String::from_utf8_lossy(&fetcher.get(&url).await?).into_owned();
@@ -94,20 +95,21 @@ pub(crate) async fn download(
     // ffmpeg reports how much it has written and how far into the video it
     // is; the final size is extrapolated from the two.
     let mut written = 0u64;
-    let outcome = ffmpeg::run(command, cancel, |line| {
-        if let Some(size) = line.strip_prefix("total_size=") {
-            written = size.trim().parse().unwrap_or(written);
-            progress.set_downloaded(written);
-        } else if let Some(position) = line.strip_prefix("out_time_us=")
-            && let Some(duration) = duration
-            && let Ok(position) = position.trim().parse::<f64>()
-            && position > 0.0
-        {
-            let fraction = (position / 1e6 / duration).clamp(0.001, 1.0);
-            progress.set_total((written as f64 / fraction) as u64);
-        }
-    })
-    .await;
+    let outcome = Tool::Ffmpeg
+        .run(command, cancel, |line| {
+            if let Some(size) = line.strip_prefix("total_size=") {
+                written = size.trim().parse().unwrap_or(written);
+                progress.set_downloaded(written);
+            } else if let Some(position) = line.strip_prefix("out_time_us=")
+                && let Some(duration) = duration
+                && let Ok(position) = position.trim().parse::<f64>()
+                && position > 0.0
+            {
+                let fraction = (position / 1e6 / duration).clamp(0.001, 1.0);
+                progress.set_total((written as f64 / fraction) as u64);
+            }
+        })
+        .await;
 
     if let Err(error) = outcome {
         engine::remove_partial(&target);

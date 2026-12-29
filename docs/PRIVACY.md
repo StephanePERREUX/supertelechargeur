@@ -31,7 +31,9 @@ Nothing is sent anywhere else.
 - When "Look for updates when the app starts" is on (it is by default, and
   can be turned off in the Updates window), it asks GitHub for the latest
   published version. GitHub sees your IP address and the app's version.
-- Installing ffmpeg on request goes through the system's package manager.
+- The address of a YouTube video is given to the yt-dlp program on your
+  computer, which connects to YouTube. No account or cookie is used.
+- Installing ffmpeg or yt-dlp on request goes through the system's package manager.
 
 ## Contact
 

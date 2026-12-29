@@ -14,6 +14,7 @@ interruption, file d'attente, intégration aux navigateurs.
 | BitTorrent | liens `magnet:` et fichiers `.torrent` (en ligne ou déposés sur la fenêtre) |
 | Vidéo HLS | `.m3u8`, meilleure qualité, AES-128, reprise |
 | Vidéo DASH, HLS à son séparé | assemblées par [ffmpeg](https://ffmpeg.org), que l'application propose d'installer |
+| YouTube | l'adresse d'une vidéo ou d'un Short, en MP4 et dans la meilleure qualité, avec [yt-dlp](https://github.com/yt-dlp/yt-dlp) et ffmpeg, que l'application propose d'installer |
 | Un site entier | l'aspirateur de site liste les fichiers liés depuis une page, jusqu'à une profondeur choisie |
 
 Et aussi : limite de débit, vérification SHA-256, identifiant et mot de passe,

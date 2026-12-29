@@ -11,7 +11,7 @@ use std::time::Duration;
 use dm_core::{
     APP_NAME, CancellationToken, DownloadInfo, DownloadOptions, FileKind, GrabOptions,
     GrabProgress, GrabbedFile, Manager, NewDownload, Queue, Schedule, Settings, Status,
-    TorrentFile,
+    Tool as Program, TorrentFile,
 };
 use iced::widget::{
     button, center, checkbox, column, container, mouse_area, opaque, pick_list, responsive, row,
@@ -408,8 +408,8 @@ enum Dialog {
     Add,
     Options,
     About,
-    /// A video needs ffmpeg: offer to install it.
-    Ffmpeg,
+    /// A video needs a program that is not there: offer to install it.
+    MissingTool(Program),
     Customize,
     Grab,
     Queues,
@@ -505,8 +505,8 @@ enum Message {
     GrabTick(usize, bool),
     GrabTickAll(bool),
     GrabDownload,
-    InstallFfmpeg,
-    FfmpegInstalled(bool),
+    InstallTool(Program),
+    ToolInstalled(Program, bool),
     FilterQueue(Option<u32>),
     QueueAdd,
     QueueRemove(u32),
@@ -634,13 +634,11 @@ fn chosen_files(contents: Option<&[(TorrentFile, bool)]>) -> Option<Vec<usize>> 
     (chosen.len() != contents.len()).then_some(chosen)
 }
 
-/// A download that failed for want of ffmpeg.
-fn needs_ffmpeg(item: &DownloadInfo) -> bool {
-    item.status == Status::Failed
-        && item
-            .error
-            .as_deref()
-            .is_some_and(dm_core::is_ffmpeg_missing)
+/// The program a download failed for want of.
+fn missing_tool(item: &DownloadInfo) -> Option<Program> {
+    let failed = item.status == Status::Failed;
+    let error = item.error.as_deref().filter(|_| failed)?;
+    Program::missing_in(error)
 }
 
 /// Local time of day in minutes since midnight.
@@ -722,8 +720,8 @@ struct App {
     sha256: String,
     user: String,
     password: String,
-    /// The offer to install ffmpeg is made once per session.
-    ffmpeg_offered: bool,
+    /// The offer to install a program is made once per session for each.
+    tools_offered: Vec<Program>,
     installing: bool,
     grabber: Grabber,
     /// Only show the downloads of this queue.
@@ -794,7 +792,7 @@ impl App {
             sha256: String::new(),
             user: String::new(),
             password: String::new(),
-            ffmpeg_offered: false,
+            tools_offered: Vec::new(),
             installing: false,
             grabber: Grabber {
                 depth: 1,
@@ -1289,24 +1287,26 @@ impl App {
                 self.settings.proxy = proxy.trim().to_owned();
                 self.manager.set_settings(self.settings.clone());
             }
-            Message::InstallFfmpeg => {
+            Message::InstallTool(tool) => {
                 self.installing = true;
                 self.error = None;
                 let (done, installed) = iced::futures::channel::oneshot::channel();
-                std::thread::spawn(move || done.send(dm_core::install_ffmpeg()));
-                return Task::perform(installed, |outcome| {
-                    Message::FfmpegInstalled(outcome.unwrap_or(false))
+                std::thread::spawn(move || done.send(tool.install()));
+                return Task::perform(installed, move |outcome| {
+                    Message::ToolInstalled(tool, outcome.unwrap_or(false))
                 });
             }
-            Message::FfmpegInstalled(installed) => {
+            Message::ToolInstalled(tool, installed) => {
                 self.installing = false;
                 if installed {
                     self.dialog = None;
-                    for item in self.items.iter().filter(|item| needs_ffmpeg(item)) {
-                        self.manager.resume(item.id);
+                    for item in &self.items {
+                        if missing_tool(item) == Some(tool) {
+                            self.manager.resume(item.id);
+                        }
                     }
                 } else {
-                    self.error = Some(t.ffmpeg_failed.into());
+                    self.error = Some(t.tool_failed.replace("{tool}", tool.name()));
                 }
             }
             Message::ClipboardRead(content) => {
@@ -1502,10 +1502,13 @@ impl App {
                 self.dialog = Some(Dialog::Extract);
             }
         }
-        if !self.ffmpeg_offered && self.dialog.is_none() && self.items.iter().any(needs_ffmpeg) {
-            self.ffmpeg_offered = true;
+        let mut missing = self.items.iter().filter_map(missing_tool);
+        if self.dialog.is_none()
+            && let Some(tool) = missing.find(|tool| !self.tools_offered.contains(tool))
+        {
+            self.tools_offered.push(tool);
             self.error = None;
-            self.dialog = Some(Dialog::Ffmpeg);
+            self.dialog = Some(Dialog::MissingTool(tool));
         }
         Task::none()
     }
@@ -1708,7 +1711,7 @@ impl App {
                 Dialog::Add => self.add_dialog(t),
                 Dialog::Options => self.options_dialog(t),
                 Dialog::About => about_dialog(t),
-                Dialog::Ffmpeg => self.ffmpeg_dialog(t),
+                Dialog::MissingTool(tool) => self.tool_dialog(tool, t),
                 Dialog::Customize => self.customize_dialog(t),
                 Dialog::Grab => self.grab_dialog(t),
                 Dialog::Queues => self.queues_dialog(t),
@@ -2707,26 +2710,28 @@ impl App {
         .into()
     }
 
-    fn ffmpeg_dialog(&self, t: &'static Text) -> Element<'_, Message> {
-        let mut content = column![
-            text(t.ffmpeg_title).size(16),
-            text(t.ffmpeg_needed).size(13),
-        ]
-        .spacing(12);
+    fn tool_dialog(&self, tool: Program, t: &'static Text) -> Element<'_, Message> {
+        let named = |content: &str| content.replace("{tool}", tool.name());
+        let needed = match tool {
+            Program::Ffmpeg => t.ffmpeg_needed,
+            Program::YtDlp => t.ytdlp_needed,
+        };
+        let mut content =
+            column![text(named(t.tool_title)).size(16), text(needed).size(13),].spacing(12);
         let mut buttons = row![space::horizontal()].spacing(8);
-        if dm_core::can_install_ffmpeg() {
+        if tool.can_install() {
             let label = if self.installing {
-                t.installing
+                t.installing.to_owned()
             } else {
-                t.install
+                named(t.install)
             };
             buttons = buttons.push(
                 button(text(label).size(13))
-                    .on_press_maybe((!self.installing).then_some(Message::InstallFfmpeg))
+                    .on_press_maybe((!self.installing).then_some(Message::InstallTool(tool)))
                     .padding([6, 16]),
             );
         } else {
-            content = content.push(text(t.ffmpeg_manual).size(13));
+            content = content.push(text(named(t.tool_manual)).size(13));
         }
         if let Some(error) = &self.error {
             content = content.push(text(error).size(13).style(text::danger));
@@ -3452,6 +3457,35 @@ mod tests {
         assert!(ui.shows("Extract the archive"));
         ui.click("Extract the archive");
         assert!(!ui.app.extracting);
+    }
+
+    #[test]
+    fn a_missing_program_is_named_in_the_offer_to_install_it() {
+        let failed = |error: dm_core::Error, status| DownloadInfo {
+            error: Some(error.to_string()),
+            ..item("x", status)
+        };
+        let missing = dm_core::Error::YtDlpMissing;
+        assert_eq!(
+            missing_tool(&failed(missing, Status::Failed)),
+            Some(Program::YtDlp)
+        );
+        let other = dm_core::Error::Truncated;
+        assert_eq!(missing_tool(&failed(other, Status::Failed)), None);
+
+        let mut ui = Session::new();
+        for (program, title) in [
+            (Program::YtDlp, "yt-dlp is needed"),
+            (Program::Ffmpeg, "ffmpeg is needed"),
+        ] {
+            ui.app.dialog = Some(Dialog::MissingTool(program));
+            assert!(ui.shows(title));
+            if program.can_install() {
+                assert!(ui.shows(&format!("Install {}", program.name())));
+            }
+            ui.click("Close");
+            assert!(!ui.shows(title));
+        }
     }
 
     #[test]

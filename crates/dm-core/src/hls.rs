@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::{self, DownloadOptions, Error, Progress, Result, State};
 use crate::ffmpeg;
 use crate::filename;
+use crate::tool::Tool;
 
 /// Segments are small; more connections than this only annoys the server.
 const MAX_CONNECTIONS: usize = 16;
@@ -382,7 +383,7 @@ pub(crate) async fn download(
                 Some(url) => {
                     // Joining the two tracks takes ffmpeg: better to find out
                     // it is missing now than after downloading everything.
-                    let ffmpeg = ffmpeg::locate().await?;
+                    let ffmpeg = Tool::Ffmpeg.locate().await?;
                     Some((parse_media(&url, &fetcher.text(&url).await?)?, ffmpeg))
                 }
                 None => None,

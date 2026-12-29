@@ -226,10 +226,11 @@ pub struct Text {
     pub grab_all: &'static str,
     pub grab_download: &'static str,
     pub proxy_hint: &'static str,
-    pub ffmpeg_title: &'static str,
+    pub tool_title: &'static str,
     pub ffmpeg_needed: &'static str,
-    pub ffmpeg_manual: &'static str,
-    pub ffmpeg_failed: &'static str,
+    pub ytdlp_needed: &'static str,
+    pub tool_manual: &'static str,
+    pub tool_failed: &'static str,
     pub install: &'static str,
     pub installing: &'static str,
 
@@ -401,11 +402,12 @@ static ENGLISH: Text = Text {
     grab_all: "All",
     grab_download: "Download the selection",
     proxy_hint: "system settings",
-    ffmpeg_title: "ffmpeg is needed",
+    tool_title: "{tool} is needed",
     ffmpeg_needed: "This video comes as separate sound and picture. Joining them takes ffmpeg, a free program that is not installed on this computer.",
-    ffmpeg_manual: "Install the \"ffmpeg\" package with your system's package manager, then resume the download.",
-    ffmpeg_failed: "ffmpeg could not be installed. Install it yourself, then resume the download.",
-    install: "Install ffmpeg",
+    ytdlp_needed: "YouTube videos are fetched by yt-dlp, a free program that is not installed on this computer. Installing it may also install Deno and ffmpeg, which it relies on.",
+    tool_manual: "Install the \"{tool}\" package with your system's package manager, then resume the download.",
+    tool_failed: "{tool} could not be installed. If this app was started as administrator, close it, start it normally and try again. Otherwise install {tool} yourself, then resume the download.",
+    install: "Install {tool}",
     installing: "Installing…",
 
     units: ["B", "KB", "MB", "GB", "TB"],
@@ -575,11 +577,12 @@ static FRENCH: Text = Text {
     grab_all: "Tout",
     grab_download: "Télécharger la sélection",
     proxy_hint: "réglages du système",
-    ffmpeg_title: "ffmpeg est nécessaire",
+    tool_title: "{tool} est nécessaire",
     ffmpeg_needed: "Le son et l'image de cette vidéo sont fournis séparément. Les réunir demande ffmpeg, un logiciel libre qui n'est pas installé sur cet ordinateur.",
-    ffmpeg_manual: "Installez le paquet « ffmpeg » avec le gestionnaire de paquets de votre système, puis reprenez le téléchargement.",
-    ffmpeg_failed: "ffmpeg n'a pas pu être installé. Installez-le vous-même, puis reprenez le téléchargement.",
-    install: "Installer ffmpeg",
+    ytdlp_needed: "Les vidéos YouTube sont récupérées par yt-dlp, un logiciel libre qui n'est pas installé sur cet ordinateur. Son installation peut aussi ajouter Deno et ffmpeg, dont il se sert.",
+    tool_manual: "Installez le paquet « {tool} » avec le gestionnaire de paquets de votre système, puis reprenez le téléchargement.",
+    tool_failed: "{tool} n'a pas pu être installé. Si l'application a été lancée en tant qu'administrateur, fermez-la, relancez-la normalement et réessayez. Sinon, installez {tool} vous-même, puis reprenez le téléchargement.",
+    install: "Installer {tool}",
     installing: "Installation…",
 
     units: ["o", "Ko", "Mo", "Go", "To"],
@@ -589,7 +592,7 @@ static FRENCH: Text = Text {
 /// reports in English and the queue remembers that text; it is translated
 /// when shown. Each entry is the start of a message: what follows it (a
 /// status code, a system message) is kept as it is.
-const FRENCH_ERRORS: [(&str, &str); 20] = [
+const FRENCH_ERRORS: [(&str, &str); 21] = [
     (
         "cannot use another source: there is nothing to compare copies with",
         "Rien à quoi comparer les copies",
@@ -633,6 +636,10 @@ const FRENCH_ERRORS: [(&str, &str); 20] = [
     (
         "ffmpeg is needed for this video, and it is not installed",
         "Cette vidéo demande ffmpeg, qui n'est pas installé",
+    ),
+    (
+        "yt-dlp is needed for YouTube videos, and it is not installed",
+        "Les vidéos YouTube demandent yt-dlp, qui n'est pas installé",
     ),
     (
         "this site cannot be explored: ",
@@ -682,6 +689,8 @@ mod tests {
         let cancelled = dm_core::Error::Cancelled.to_string();
         assert_ne!(Language::French.error(&cancelled), cancelled);
         let missing = dm_core::Error::FfmpegMissing.to_string();
+        assert_ne!(Language::French.error(&missing), missing);
+        let missing = dm_core::Error::YtDlpMissing.to_string();
         assert_ne!(Language::French.error(&missing), missing);
         let truncated = dm_core::Error::Truncated.to_string();
         assert_ne!(Language::French.error(&truncated), truncated);

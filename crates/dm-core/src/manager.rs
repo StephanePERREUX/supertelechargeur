@@ -997,6 +997,7 @@ impl Shared {
             let cancel = CancellationToken::new();
             let connections = inner.settings.connections;
             let announced_mirrors = inner.settings.mirrors;
+            let proxy = inner.settings.proxy.clone();
             let upload_limit = inner.settings.upload_limit;
             let incoming = inner.settings.torrent_incoming;
             let port = inner.settings.torrent_port;
@@ -1025,6 +1026,7 @@ impl Shared {
                 .map(|name| name.to_string_lossy().into_owned());
             opts.connections = connections;
             opts.limiter = Some(self.limiter.clone());
+            opts.proxy = proxy;
             opts.only_files = entry.request.only_files.clone();
             opts.upload_limit = upload_limit;
             // On every address of the machine.

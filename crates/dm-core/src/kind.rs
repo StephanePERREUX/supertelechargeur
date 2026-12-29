@@ -55,12 +55,13 @@ impl FileKind {
     }
 
     /// The type a download will have, as far as its address and the name
-    /// asked for can tell. Video streams count as videos.
+    /// asked for can tell. Video streams and YouTube pages count as videos.
     pub fn of_download(url: &str, file_name: Option<&str>) -> Option<Self> {
         let path = url.split(['?', '#']).next().unwrap_or(url);
         let last = path.rsplit('/').next().unwrap_or(path);
         let lower = last.to_ascii_lowercase();
-        if lower.ends_with(".m3u8") || lower.ends_with(".mpd") {
+        if lower.ends_with(".m3u8") || lower.ends_with(".mpd") || crate::youtube::is_video_page(url)
+        {
             return Some(FileKind::Video);
         }
         file_name.and_then(Self::of).or_else(|| Self::of(last))
@@ -84,6 +85,7 @@ mod tests {
             of("https://x/play/master.m3u8", None),
             Some(FileKind::Video)
         );
+        assert_eq!(of("https://youtu.be/abc", None), Some(FileKind::Video));
         assert_eq!(
             of("https://x/get?id=3", Some("Report.pdf")),
             Some(FileKind::Documents)

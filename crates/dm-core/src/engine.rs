@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::filename;
 use crate::limiter::RateLimiter;
 use crate::sources::{SourceInfo, SourceState, Sources};
-use crate::{dash, ftp, hls, mirror, torrent};
+use crate::{dash, ftp, hls, mirror, torrent, youtube};
 
 const MAX_CONNECTIONS: usize = 32;
 /// Below this size an extra connection costs more than it saves.
@@ -55,6 +55,8 @@ pub enum Error {
     Checksum { expected: String, actual: String },
     #[error("ffmpeg is needed for this video, and it is not installed")]
     FfmpegMissing,
+    #[error("yt-dlp is needed for YouTube videos, and it is not installed")]
+    YtDlpMissing,
     #[error("this site cannot be explored: {0}")]
     Grab(String),
     #[error("BitTorrent error: {0}")]
@@ -102,6 +104,9 @@ pub struct DownloadOptions {
     pub known_name: Option<String>,
     /// Shared bandwidth cap; share one limiter between downloads for a global cap.
     pub limiter: Option<Arc<RateLimiter>>,
+    /// Proxy for the programs called on for a download, which do not go
+    /// through the client; empty to follow the system's settings.
+    pub proxy: String,
     /// BitTorrent: peers to contact besides those found for the torrent.
     pub peers: Vec<std::net::SocketAddr>,
     /// BitTorrent: look for peers (trackers, DHT, local network). Without
@@ -147,6 +152,7 @@ impl DownloadOptions {
             announced_mirrors: true,
             known_name: None,
             limiter: None,
+            proxy: String::new(),
             peers: Vec::new(),
             torrent_discovery: true,
             only_files: None,
@@ -269,11 +275,6 @@ pub fn client_with_proxy(proxy: &str) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-/// Whether a failed download's message means ffmpeg has to be installed.
-pub fn is_ffmpeg_missing(message: &str) -> bool {
-    message == Error::FfmpegMissing.to_string()
-}
-
 /// Deletes the partial data an unfinished download left next to `target`.
 pub fn remove_partial(target: &Path) {
     let _ = std::fs::remove_file(part_path(target));
@@ -302,6 +303,10 @@ pub async fn download(
     }
     if ftp::is_ftp(&opts.url) {
         let target = ftp::download(opts, &progress, &cancel).await?;
+        return verified(target, opts).await;
+    }
+    if youtube::is_video_page(&opts.url) {
+        let target = youtube::download(opts, &progress, &cancel).await?;
         return verified(target, opts).await;
     }
     match web_download(client, opts, &progress, &cancel).await {

@@ -16,7 +16,7 @@ async fn videos_needing_ffmpeg_say_so_before_downloading_anything() {
     // SAFETY: the only test of this program, so nothing else reads the
     // environment while it changes.
     unsafe { std::env::set_var("SUPERTELECHARGEUR_FFMPEG", "no-such-ffmpeg-anywhere") };
-    assert!(dm_core::find_ffmpeg().is_none());
+    assert!(dm_core::Tool::Ffmpeg.find().is_none());
 
     let mut routes = HashMap::new();
     routes.insert(
@@ -53,7 +53,10 @@ async fn videos_needing_ffmpeg_say_so_before_downloading_anything() {
             matches!(result, Err(Error::FfmpegMissing)),
             "{name}: {result:?}"
         );
-        assert!(dm_core::is_ffmpeg_missing(&message));
+        assert_eq!(
+            dm_core::Tool::missing_in(&message),
+            Some(dm_core::Tool::Ffmpeg)
+        );
         // The probe and the playlists at most: no segment was fetched.
         assert!(server.requests.load(Ordering::Relaxed) <= 4, "{name}");
     }
