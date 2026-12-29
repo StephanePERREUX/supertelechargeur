@@ -10,6 +10,7 @@ interruption, file d'attente, intégration aux navigateurs.
 | --- | --- |
 | HTTP / HTTPS | plusieurs connexions par fichier, découpage dynamique, reprise |
 | FTP, FTPS | `ftp://`, `ftps://` (TLS explicite, implicite sur le port 990), reprise |
+| Metalink | fichiers `.meta4` et `.metalink` décrivant un seul fichier : ses miroirs et son empreinte |
 | BitTorrent | liens `magnet:` et fichiers `.torrent` (en ligne ou déposés sur la fenêtre) |
 | Vidéo HLS | `.m3u8`, meilleure qualité, AES-128, reprise |
 | Vidéo DASH, HLS à son séparé | assemblées par [ffmpeg](https://ffmpeg.org), que l'application propose d'installer |
@@ -77,6 +78,29 @@ Par défaut, aucun port n'est ouvert aux connexions entrantes ; l'option
 « accepter les connexions entrantes » en ouvre un et demande au routeur
 (UPnP) de le laisser passer. Le port peut être choisi ; s'il est déjà pris
 (par un autre torrent en cours, par exemple), un port libre est utilisé.
+
+## Plusieurs sources pour un même fichier
+
+Un fichier web peut venir de plusieurs serveurs à la fois : les connexions se
+répartissent selon la vitesse de chacun, et une source trop lente ou en panne
+est abandonnée au profit des autres.
+
+- Les miroirs annoncés par le serveur (en-têtes `Link`, Metalink) sont
+  utilisés automatiquement pour les fichiers de 4 Mo et plus ; une option
+  permet de s'en passer.
+- Clic droit → « Propriétés » permet d'ajouter une autre adresse du même
+  fichier, ou de chercher des copies sur Internet. La recherche ne part que
+  sur demande, envoie le nom du fichier au moteur choisi dans les options
+  (DuckDuckGo par défaut), et rien n'est utilisé sans votre accord. Elle ne
+  trouve que ce que le moteur connaît, donc souvent rien.
+- En ligne de commande : `--mirror ADRESSE` (répétable), `--no-mirrors`.
+
+Une source n'est utilisée que si sa taille et des extraits de son contenu
+correspondent au fichier. Cela écarte les autres versions, mais ne prouve pas
+que chaque octet est identique : seule une empreinte SHA-256, donnée par vous
+ou annoncée par le serveur, le vérifie. Si elle ne correspond pas, le fichier
+est repris depuis le serveur d'origine seul. Les cookies et mots de passe ne
+sont jamais envoyés aux autres sources.
 
 ## Files d'attente
 

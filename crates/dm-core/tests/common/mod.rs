@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +24,11 @@ pub struct Config {
     pub busy_for: u64,
     /// Bodies served at specific lower-case paths instead of the payload.
     pub routes: HashMap<String, Vec<u8>>,
+    /// Header lines added to every answer, each ending in CRLF.
+    pub extra_headers: String,
+    /// Once this many body bytes have been sent, cut every connection and
+    /// answer 404.
+    pub dies_after: Option<u64>,
 }
 
 impl Default for Config {
@@ -35,6 +40,8 @@ impl Default for Config {
             required_header: None,
             busy_for: 0,
             routes: HashMap::new(),
+            extra_headers: String::new(),
+            dies_after: None,
         }
     }
 }
@@ -44,6 +51,8 @@ pub struct Server {
     /// Body bytes actually sent, across all connections.
     pub sent: Arc<AtomicU64>,
     pub requests: Arc<AtomicU64>,
+    /// The requests received, in lower case.
+    pub log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
@@ -73,8 +82,9 @@ pub async fn serve(data: Arc<Vec<u8>>, config: Config) -> Server {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let sent = Arc::new(AtomicU64::new(0));
     let requests = Arc::new(AtomicU64::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
     tokio::spawn({
-        let (sent, requests) = (sent.clone(), requests.clone());
+        let (sent, requests, log) = (sent.clone(), requests.clone(), log.clone());
         async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -82,7 +92,13 @@ pub async fn serve(data: Arc<Vec<u8>>, config: Config) -> Server {
                     tokio::spawn(refuse(stream));
                     continue;
                 }
-                tokio::spawn(handle(stream, data.clone(), config.clone(), sent.clone()));
+                tokio::spawn(handle(
+                    stream,
+                    data.clone(),
+                    config.clone(),
+                    sent.clone(),
+                    log.clone(),
+                ));
             }
         }
     });
@@ -90,6 +106,7 @@ pub async fn serve(data: Arc<Vec<u8>>, config: Config) -> Server {
         base,
         sent,
         requests,
+        log,
     }
 }
 
@@ -107,7 +124,13 @@ Connection: close
         .await;
 }
 
-async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent: Arc<AtomicU64>) {
+async fn handle(
+    mut stream: TcpStream,
+    data: Arc<Vec<u8>>,
+    config: Config,
+    sent: Arc<AtomicU64>,
+    log: Arc<Mutex<Vec<String>>>,
+) {
     let mut request = Vec::new();
     let mut buf = [0u8; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -117,6 +140,17 @@ async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent:
         }
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    log.lock().unwrap().push(request.clone());
+    let dead = || {
+        let limit = config.dies_after;
+        limit.is_some_and(|limit| sent.load(Ordering::Relaxed) >= limit)
+    };
+    if dead() {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     if let Some(required) = config.required_header
         && !request.lines().any(|line| line.trim() == required)
     {
@@ -161,15 +195,16 @@ async fn handle(mut stream: TcpStream, data: Arc<Vec<u8>>, config: Config, sent:
         None => ("HTTP/1.1 200 OK\r\n".to_owned(), data, 0),
     };
     let head = format!(
-        "{head}Content-Type: {content_type}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-        body.len()
+        "{head}Content-Type: {content_type}\r\nContent-Length: {}\r\nETag: \"v1\"\r\n{}Connection: close\r\n\r\n",
+        body.len(),
+        config.extra_headers
     );
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
     }
     let slow = !config.delay.is_zero() && (offset == 0 || !config.slow_only_from_zero);
     for chunk in body.chunks(CHUNK) {
-        if stream.write_all(chunk).await.is_err() {
+        if dead() || stream.write_all(chunk).await.is_err() {
             return;
         }
         sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);

@@ -1361,10 +1361,12 @@ name = "dm-core"
 version = "0.1.1"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "cbc",
  "dirs",
  "librqbit",
  "percent-encoding",
+ "quick-xml",
  "reqwest",
  "rusqlite",
  "rustls",

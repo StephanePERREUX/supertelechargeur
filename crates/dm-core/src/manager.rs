@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::{self, DownloadOptions, Error, Progress, Result};
 use crate::kind::FileKind;
 use crate::limiter::RateLimiter;
+use crate::sources::{SourceInfo, SourceState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -108,6 +109,13 @@ pub struct Settings {
     /// Offer to unpack an archive when its download finishes.
     #[serde(default = "yes")]
     pub offer_extract: bool,
+    /// Use the mirrors servers announce for their files.
+    #[serde(default = "yes")]
+    pub mirrors: bool,
+    /// Search engine asked for copies of a file, with `{query}` for the
+    /// words; empty for the usual one. Only used on request.
+    #[serde(default)]
+    pub search_url: String,
 }
 
 fn yes() -> bool {
@@ -169,6 +177,8 @@ impl Settings {
             seed_ratio: default_seed_ratio(),
             check_updates: true,
             offer_extract: true,
+            mirrors: true,
+            search_url: String::new(),
         }
     }
 
@@ -206,6 +216,8 @@ pub struct NewDownload {
     pub queue: u32,
     /// BitTorrent: the files to download, `None` for all.
     pub only_files: Option<Vec<usize>>,
+    /// Other addresses of the same file.
+    pub mirrors: Vec<String>,
 }
 
 /// A snapshot of one download, for display.
@@ -228,6 +240,10 @@ pub struct DownloadInfo {
     pub error: Option<String>,
     /// The finished file once completed; where it will be before that.
     pub path: Option<PathBuf>,
+    /// Other addresses of the same file, as given or found so far.
+    pub mirrors: Vec<String>,
+    /// Where the data is coming from, while it runs.
+    pub sources: Vec<SourceInfo>,
 }
 
 struct Entry {
@@ -410,6 +426,7 @@ fn open_db(path: &Path) -> Result<Connection> {
     for (column, declaration) in [
         ("queue", "INTEGER NOT NULL DEFAULT 0"),
         ("only_files", "TEXT"),
+        ("mirrors", "TEXT NOT NULL DEFAULT '[]'"),
     ] {
         let known: bool = db.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = ?1",
@@ -439,8 +456,9 @@ fn saved_settings(db: &Connection) -> rusqlite::Result<Option<Settings>> {
 fn insert_request(db: &Connection, request: &NewDownload) -> rusqlite::Result<i64> {
     let headers = serde_json::to_string(&request.headers).expect("headers serialise");
     db.execute(
-        "INSERT INTO downloads (url, dir, file_name, headers, sha256, queue, only_files)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO downloads (url, dir, file_name, headers, sha256, queue, only_files,
+                                mirrors)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             request.url,
             path_text(&request.dir),
@@ -452,16 +470,21 @@ fn insert_request(db: &Connection, request: &NewDownload) -> rusqlite::Result<i6
                 .only_files
                 .as_ref()
                 .map(|files| serde_json::to_string(files).expect("indices serialise")),
+            mirrors_text(&request.mirrors),
         ],
     )?;
     Ok(db.last_insert_rowid())
+}
+
+fn mirrors_text(mirrors: &[String]) -> String {
+    serde_json::to_string(mirrors).expect("addresses serialise")
 }
 
 /// Reads the downloads whose id is greater than `after`, oldest first.
 fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
     let mut query = db.prepare(
         "SELECT id, url, dir, file_name, headers, sha256, status, downloaded, total, error, path,
-                queue, only_files
+                queue, only_files, mirrors
          FROM downloads WHERE id > ?1 ORDER BY id",
     )?;
     let rows = query.query_map([after], |row| {
@@ -477,6 +500,7 @@ fn load_entries(db: &Connection, after: i64) -> rusqlite::Result<Vec<Entry>> {
                 only_files: row
                     .get::<_, Option<String>>(12)?
                     .and_then(|files| serde_json::from_str(&files).ok()),
+                mirrors: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
             },
             status: Status::parse(&row.get::<_, String>(6)?),
             downloaded: row.get::<_, i64>(7)? as u64,
@@ -615,6 +639,49 @@ impl Manager {
         self.shared.schedule();
     }
 
+    /// Replaces the other addresses of a download. A running one starts again
+    /// from where it is to use them, and one that failed gets another chance
+    /// when an address is new.
+    pub fn set_mirrors(&self, id: i64, mirrors: Vec<String>) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap();
+            let Some(index) = inner.entries.iter().position(|e| e.id == id) else {
+                return;
+            };
+            let entry = &mut inner.entries[index];
+            if entry.request.mirrors == mirrors || entry.status == Status::Completed {
+                return;
+            }
+            let more = mirrors.iter().any(|m| !entry.request.mirrors.contains(m));
+            entry.request.mirrors = mirrors;
+            match (entry.status, &entry.task) {
+                (Status::Running, Some(task)) => {
+                    task.cancel.cancel();
+                    entry.status = Status::Queued;
+                }
+                (Status::Failed, _) if more => {
+                    entry.status = Status::Queued;
+                    entry.error = None;
+                }
+                _ => {}
+            }
+            inner.persist(&inner.entries[index]);
+        }
+        self.shared.schedule();
+    }
+
+    /// What [`crate::find_copies`] needs to look for copies of a download:
+    /// how it is fetched, and where it is being saved.
+    pub fn description(&self, id: i64) -> Option<(DownloadOptions, Option<PathBuf>)> {
+        let inner = self.shared.inner.lock().unwrap();
+        let entry = inner.entries.iter().find(|e| e.id == id)?;
+        let mut opts = DownloadOptions::new(&entry.request.url, &entry.request.dir);
+        opts.headers = entry.request.headers.clone();
+        opts.sha256 = entry.request.sha256.clone();
+        opts.mirrors = entry.request.mirrors.clone();
+        Some((opts, entry.path.clone()))
+    }
+
     /// Puts a paused or failed download back in the queue.
     pub fn resume(&self, id: i64) {
         self.shared.with_entry(id, |entry| {
@@ -689,6 +756,11 @@ impl Manager {
                     queue: entry.request.queue,
                     error: entry.error.clone(),
                     path: entry.path.clone(),
+                    mirrors: entry.request.mirrors.clone(),
+                    sources: match &entry.task {
+                        Some(task) => task.progress.sources(),
+                        None => Vec::new(),
+                    },
                 }
             })
             .collect()
@@ -817,7 +889,8 @@ impl Entry {
 impl Inner {
     fn persist(&self, entry: &Entry) {
         report(self.db.execute(
-            "UPDATE downloads SET status = ?2, downloaded = ?3, total = ?4, error = ?5, path = ?6
+            "UPDATE downloads SET status = ?2, downloaded = ?3, total = ?4, error = ?5, path = ?6,
+                    mirrors = ?7
              WHERE id = ?1",
             params![
                 entry.id,
@@ -826,6 +899,7 @@ impl Inner {
                 entry.total.map(|n| n as i64),
                 entry.error,
                 entry.path.as_deref().map(path_text),
+                mirrors_text(&entry.request.mirrors),
             ],
         ));
     }
@@ -922,6 +996,7 @@ impl Shared {
             let progress = Arc::new(Progress::default());
             let cancel = CancellationToken::new();
             let connections = inner.settings.connections;
+            let announced_mirrors = inner.settings.mirrors;
             let upload_limit = inner.settings.upload_limit;
             let incoming = inner.settings.torrent_incoming;
             let port = inner.settings.torrent_port;
@@ -941,6 +1016,13 @@ impl Shared {
             opts.file_name = entry.request.file_name.clone();
             opts.headers = entry.request.headers.clone();
             opts.sha256 = entry.request.sha256.clone();
+            opts.mirrors = entry.request.mirrors.clone();
+            opts.announced_mirrors = announced_mirrors;
+            opts.known_name = entry
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned());
             opts.connections = connections;
             opts.limiter = Some(self.limiter.clone());
             opts.only_files = entry.request.only_files.clone();
@@ -977,6 +1059,19 @@ impl Shared {
             let on_complete = inner.settings.on_complete.clone();
             let entry = &mut inner.entries[index];
             entry.sync_with_task();
+            // Mirrors that proved right are worth remembering: they can finish
+            // the download should its own server disappear.
+            if let Some(task) = &entry.task
+                && result.is_err()
+            {
+                for source in task.progress.sources() {
+                    let known = entry.request.mirrors.contains(&source.url);
+                    let proven = source.state == SourceState::Usable && source.downloaded > 0;
+                    if !source.origin && !known && proven {
+                        entry.request.mirrors.push(source.url);
+                    }
+                }
+            }
             entry.task = None;
             entry.seeding = seeding;
             // Removed, or the app is closing, while the download was ending.

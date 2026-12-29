@@ -100,7 +100,7 @@ fn file_name(url: &Url) -> String {
 /// The addresses a page links to (`href` and `src` attributes), resolved
 /// against the page's own address. Tolerant of sloppy HTML by design: this
 /// looks for attributes, it does not parse the document.
-fn links(html: &str, base: &Url) -> Vec<Url> {
+pub(crate) fn links(html: &str, base: &Url) -> Vec<Url> {
     let lower = html.to_ascii_lowercase();
     let mut found = Vec::new();
     for attribute in ["href", "src"] {
@@ -166,7 +166,7 @@ fn disallowed(robots: &str) -> Vec<String> {
 }
 
 /// Fetches a page; `None` when the address turns out to be a file.
-async fn page(client: &Client, url: &Url) -> Result<Option<String>> {
+pub(crate) async fn page(client: &Client, url: &Url) -> Result<Option<String>> {
     let mut response = client.get(url.clone()).send().await?.error_for_status()?;
     let is_html = response
         .headers()

@@ -22,6 +22,12 @@ Nothing is sent anywhere else.
 
 - It connects to the servers you download from, and for BitTorrent to the
   trackers and peers of the torrent, which see your IP address.
+- When the server of a file announces mirrors, the app also downloads from
+  those, which see your IP address (this can be turned off in the options).
+  Mirrors never receive the cookies or passwords meant for the original site.
+- "Look for it on the web", in the properties of a download, sends the name of
+  the file to the search engine set in the options (DuckDuckGo by default),
+  then opens the pages it finds. This only happens when you press the button.
 - When "Look for updates when the app starts" is on (it is by default, and
   can be turned off in the Updates window), it asks GitHub for the latest
   published version. GitHub sees your IP address and the app's version.

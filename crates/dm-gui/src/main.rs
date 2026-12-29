@@ -541,6 +541,16 @@ enum Message {
     UpdateDownloaded(Result<PathBuf, String>),
     OpenUpdatePage,
     SeedRatioChanged(String),
+    MirrorChanged(String),
+    /// Add the address typed to the sources of the selected download.
+    MirrorAdd,
+    MirrorUse(String),
+    MirrorRemove(String),
+    /// Look on the web for copies of the selected download.
+    FindCopies,
+    CopiesFound(i64, Result<Vec<String>, String>),
+    MirrorsToggled(bool),
+    SearchChanged(String),
 }
 
 /// An hour of the day, as offered by the schedule pickers.
@@ -649,6 +659,33 @@ fn is_link(text: &str) -> bool {
         && !text.contains(char::is_whitespace)
 }
 
+fn is_web_link(text: &str) -> bool {
+    is_link(text) && text.starts_with("http")
+}
+
+/// The search engine, as people know it.
+fn search_host(search: &str) -> String {
+    let address = match search.trim() {
+        "" => dm_core::DEFAULT_SEARCH,
+        other => other,
+    };
+    let host = address.split("://").nth(1).unwrap_or(address);
+    let host = host.split(['/', '?']).next().unwrap_or(host);
+    host.trim_start_matches("html.").to_owned()
+}
+
+/// What a source has given, or why it is not used.
+fn source_state(source: &dm_core::SourceInfo, t: &Text) -> String {
+    match source.state {
+        dm_core::SourceState::Usable => {
+            let bytes = format_bytes(source.downloaded, &t.units);
+            format!("{bytes} ({}×)", source.connections)
+        }
+        dm_core::SourceState::Failed => t.source_failed.to_owned(),
+        dm_core::SourceState::Different => t.source_different.to_owned(),
+    }
+}
+
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::new();
@@ -711,6 +748,11 @@ struct App {
     /// goes ahead.
     duplicate: Option<i64>,
     torrent_port: String,
+    /// Another address for the selected download, as typed.
+    mirror: String,
+    /// The search for copies under way, and what the last one found.
+    searching: Option<CancellationToken>,
+    copies: Option<Result<Vec<String>, String>>,
     /// Whether connecting the browsers worked, once tried.
     browsers: Option<Result<(), String>>,
     update: UpdateState,
@@ -758,6 +800,9 @@ impl App {
                 depth: 1,
                 ..Grabber::default()
             },
+            mirror: String::new(),
+            searching: None,
+            copies: None,
             browsers: None,
             update: UpdateState::Unknown,
             queue_filter: None,
@@ -1068,6 +1113,72 @@ impl App {
                 if let Some(cancel) = self.listing.take() {
                     cancel.cancel();
                 }
+                self.forget_copies();
+            }
+            Message::MirrorChanged(typed) => {
+                self.mirror = typed;
+                self.error = None;
+            }
+            Message::MirrorAdd => {
+                let url = self.mirror.trim().to_owned();
+                if is_web_link(&url) {
+                    self.mirror.clear();
+                    self.error = None;
+                    self.change_mirrors(|mirrors| mirrors.push(url));
+                } else {
+                    self.error = Some(t.bad_link.into());
+                }
+            }
+            Message::MirrorUse(url) => {
+                if let Some(Ok(copies)) = &mut self.copies {
+                    copies.retain(|copy| *copy != url);
+                }
+                self.change_mirrors(|mirrors| mirrors.push(url));
+            }
+            Message::MirrorRemove(url) => {
+                self.change_mirrors(|mirrors| mirrors.retain(|mirror| *mirror != url));
+            }
+            Message::FindCopies => {
+                let known = self
+                    .selected
+                    .and_then(|id| Some((id, self.manager.description(id)?)));
+                if self.searching.is_none()
+                    && let Some((id, (options, target))) = known
+                    && let Ok(client) = dm_core::client_with_proxy(&self.settings.proxy)
+                {
+                    let cancel = CancellationToken::new();
+                    self.searching = Some(cancel.clone());
+                    self.copies = None;
+                    let search = self.settings.search_url.clone();
+                    return Task::perform(
+                        async move {
+                            dm_core::find_copies(
+                                &client,
+                                &options,
+                                target.as_deref(),
+                                &search,
+                                &cancel,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())
+                        },
+                        move |outcome| Message::CopiesFound(id, outcome),
+                    );
+                }
+            }
+            Message::CopiesFound(id, outcome) => {
+                // An answer for a window closed since then is of no use.
+                if self.selected == Some(id) && self.searching.take().is_some() {
+                    self.copies = Some(outcome);
+                }
+            }
+            Message::MirrorsToggled(on) => {
+                self.settings.mirrors = on;
+                self.manager.set_settings(self.settings.clone());
+            }
+            Message::SearchChanged(typed) => {
+                self.settings.search_url = typed.trim().to_owned();
+                self.manager.set_settings(self.settings.clone());
             }
             Message::GrabUrlChanged(url) => self.grabber.url = url,
             Message::GrabDepth(depth) => self.grabber.depth = depth,
@@ -1419,7 +1530,11 @@ impl App {
             }
             Action::Options => self.dialog = Some(Dialog::Options),
             Action::About => self.dialog = Some(Dialog::About),
-            Action::Properties => self.dialog = Some(Dialog::Properties),
+            Action::Properties => {
+                self.forget_copies();
+                self.error = None;
+                self.dialog = Some(Dialog::Properties);
+            }
             Action::CheckUpdates => {
                 self.dialog = Some(Dialog::Update);
                 if !matches!(self.update, UpdateState::Downloading(..)) {
@@ -1783,6 +1898,133 @@ impl App {
             .into()
     }
 
+    /// Ends the search for copies, and forgets what it found.
+    fn forget_copies(&mut self) {
+        if let Some(cancel) = self.searching.take() {
+            cancel.cancel();
+        }
+        self.copies = None;
+        self.mirror.clear();
+    }
+
+    fn change_mirrors(&self, change: impl FnOnce(&mut Vec<String>)) {
+        if let Some(item) = self.selected_item() {
+            let mut mirrors = item.mirrors.clone();
+            change(&mut mirrors);
+            let mut seen = std::collections::HashSet::from([item.url.clone()]);
+            mirrors.retain(|url| seen.insert(url.clone()));
+            self.manager.set_mirrors(item.id, mirrors);
+        }
+    }
+
+    /// Where the file comes from, and what can be done to find it elsewhere.
+    fn sources_section<'a>(
+        &'a self,
+        item: &'a DownloadInfo,
+        t: &'static Text,
+    ) -> Element<'a, Message> {
+        let address = |url: &str| {
+            text(url.to_owned())
+                .size(12)
+                .wrapping(text::Wrapping::Glyph)
+                .width(Fill)
+        };
+        let mut list = column![].spacing(6);
+        for source in item
+            .sources
+            .iter()
+            .filter(|source| !source.origin && !item.mirrors.contains(&source.url))
+        {
+            let state = source_state(source, t);
+            list = list.push(row![address(&source.url), text(state).size(12)].spacing(8));
+        }
+        for url in &item.mirrors {
+            let source = item.sources.iter().find(|source| source.url == *url);
+            let state = source.map_or(t.source_wait.to_owned(), |s| source_state(s, t));
+            list = list.push(
+                row![
+                    address(url),
+                    text(state).size(12),
+                    button(text("✕").size(12))
+                        .on_press(Message::MirrorRemove(url.clone()))
+                        .style(button::secondary)
+                        .padding([2, 8]),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+        if let Some(Ok(copies)) = &self.copies {
+            for url in copies {
+                list = list.push(
+                    row![
+                        address(url),
+                        button(text(t.mirror_use).size(12))
+                            .on_press(Message::MirrorUse(url.clone()))
+                            .padding([2, 8]),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
+            }
+        }
+        // Leaves room for the scroll bar.
+        let list = container(list).padding(Padding::ZERO.right(12));
+        let mut section = column![
+            text(t.sources).size(13),
+            container(scrollable(list)).max_height(170),
+            row![
+                text_input(t.mirror_hint, &self.mirror)
+                    .on_input(Message::MirrorChanged)
+                    .on_submit(Message::MirrorAdd)
+                    .size(13),
+                button(text(t.mirror_add).size(13))
+                    .on_press(Message::MirrorAdd)
+                    .style(button::secondary)
+                    .padding([5, 12]),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+        if let Some(error) = &self.error {
+            section = section.push(text(error.clone()).size(12).style(text::danger));
+        }
+        section = match &self.copies {
+            Some(Ok(copies)) if copies.is_empty() => {
+                section.push(text(t.copies_none).size(12).style(text::secondary))
+            }
+            Some(Ok(_)) => section.push(text(t.copies_check).size(12).style(text::secondary)),
+            Some(Err(error)) => {
+                let error = self.language.error(error);
+                section.push(text(error).size(12).style(text::danger))
+            }
+            None => section,
+        };
+        let searching = self.searching.is_some();
+        let label = match searching {
+            true => t.copies_searching,
+            false => t.copies_find,
+        };
+        let note = format!(
+            "{} {}",
+            t.copies_note,
+            search_host(&self.settings.search_url)
+        );
+        section
+            .push(
+                row![
+                    button(text(label).size(13))
+                        .on_press_maybe((!searching).then_some(Message::FindCopies))
+                        .style(button::secondary)
+                        .padding([5, 12]),
+                    text(note).size(12).style(text::secondary),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .into()
+    }
+
     fn properties_dialog(&self, t: &'static Text) -> Element<'_, Message> {
         let mut details = column![].spacing(6);
         if let Some(item) = self.selected_item() {
@@ -1819,10 +2061,18 @@ impl App {
                 details = details.push(
                     row![
                         text(label).size(13).style(text::secondary).width(110),
-                        text(value).size(13).width(Fill),
+                        text(value)
+                            .size(13)
+                            .wrapping(text::Wrapping::Glyph)
+                            .width(Fill),
                     ]
                     .spacing(8),
                 );
+            }
+            if is_web_link(&item.url) && item.status != Status::Completed {
+                details = details
+                    .push(rule::horizontal(1))
+                    .push(self.sources_section(item, t));
             }
         }
         column![
@@ -2496,8 +2746,7 @@ impl App {
         let line = |name: &'static str, control: Element<'static, Message>| {
             row![label(name), control].spacing(8).align_y(Center)
         };
-        column![
-            text(t.options).size(16),
+        let settings = column![
             text(t.save_to).size(13),
             row![
                 text(self.settings.download_dir.display().to_string())
@@ -2596,6 +2845,19 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
+            checkbox(self.settings.mirrors)
+                .label(t.mirrors_auto)
+                .text_size(13)
+                .on_toggle(Message::MirrorsToggled),
+            row![
+                label(t.search_engine),
+                text_input(dm_core::DEFAULT_SEARCH, &self.settings.search_url)
+                    .on_input(Message::SearchChanged)
+                    .size(13)
+                    .width(230),
+            ]
+            .spacing(8)
+            .align_y(Center),
             checkbox(self.settings.sort_by_type)
                 .label(t.sort_by_type)
                 .text_size(13)
@@ -2633,6 +2895,14 @@ impl App {
                 .label(t.extract_always_offer)
                 .text_size(13)
                 .on_toggle(Message::OfferExtractToggled),
+        ]
+        .spacing(12)
+        // Leaves room for the scroll bar.
+        .padding(Padding::ZERO.right(14));
+        column![
+            text(t.options).size(16),
+            // The buttons below must stay within reach in the usual window.
+            container(scrollable(settings)).max_height(550),
             row![
                 checkbox(self.settings.dark)
                     .label(t.dark_theme)
@@ -2874,6 +3144,8 @@ mod tests {
             queue: 0,
             error: None,
             path: None,
+            mirrors: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
@@ -3045,6 +3317,20 @@ mod tests {
             });
         }
 
+        /// Turns the wheel to the end of the list under the middle of the
+        /// window, then clicks.
+        fn scroll_and_click(&mut self, label: &str) {
+            use iced::mouse::{Event, ScrollDelta};
+            self.drive(|window| {
+                window.point_at(iced::Point::new(512.0, 384.0));
+                let delta = ScrollDelta::Pixels { x: 0.0, y: -5000.0 };
+                window.simulate([iced::Event::Mouse(Event::WheelScrolled { delta })]);
+                if let Err(error) = window.click(label) {
+                    panic!("cannot click {label:?} after scrolling: {error}");
+                }
+            });
+        }
+
         /// Types into the `nth` text field on screen, counted from 0.
         fn write(&mut self, nth: usize, typed: &str) {
             use iced_test::selector::{Candidate, Target};
@@ -3187,11 +3473,14 @@ mod tests {
     fn options_are_changed_by_clicking_and_typing() {
         let mut ui = Session::new();
         ui.click("Options");
-        ui.click("BitTorrent: keep sharing when done");
-        ui.click("BitTorrent: accept incoming connections");
+        ui.scroll_and_click("BitTorrent: keep sharing when done");
+        ui.scroll_and_click("BitTorrent: accept incoming connections");
         ui.click("Dark theme");
         let settings = ui.app.manager.settings();
         assert!(settings.seed && settings.torrent_incoming && settings.dark);
+        assert!(settings.mirrors);
+        ui.click("Use the mirrors servers announce");
+        assert!(!ui.app.manager.settings().mirrors);
 
         // The speed limit is the first field, in kilobytes.
         ui.write(0, "250");
@@ -3221,6 +3510,44 @@ mod tests {
         assert!(ui.shows("http://127.0.0.1:9/file.zip"));
         ui.click("Close");
         assert!(!ui.shows("Saved as"));
+    }
+
+    #[test]
+    fn other_sources_are_added_found_and_removed_in_the_properties() {
+        let mut ui = Session::new();
+        ui.click("Add URL");
+        ui.write(0, "http://127.0.0.1:9/file.zip");
+        ui.click("OK");
+        let _ = ui.app.update(Message::Do(Action::Properties));
+        assert!(ui.shows("Sends the name of the file to duckduckgo.com"));
+        ui.write(0, "ftp://a");
+        ui.click("Add");
+        assert!(ui.list()[0].mirrors.is_empty());
+        assert!(ui.app.error.is_some());
+        let _ = ui.app.update(Message::MirrorChanged(String::new()));
+        ui.write(0, "http://127.0.0.1:9/b.zip");
+        ui.click("Add");
+        assert_eq!(ui.list()[0].mirrors, ["http://127.0.0.1:9/b.zip"]);
+        assert!(ui.shows("to be checked"));
+
+        // The search itself is not run here: only its outcome is delivered.
+        let id = ui.list()[0].id;
+        ui.app.searching = Some(CancellationToken::new());
+        assert!(ui.shows("Searching…"));
+        let copy = "https://example.org/file.zip".to_owned();
+        let _ = ui
+            .app
+            .update(Message::CopiesFound(id, Ok(vec![copy.clone()])));
+        ui.click("Use");
+        assert_eq!(ui.list()[0].mirrors, ["http://127.0.0.1:9/b.zip", &copy]);
+        assert!(!ui.shows("Use"));
+        ui.click("✕");
+        assert_eq!(ui.list()[0].mirrors, [copy]);
+        ui.click("Close");
+
+        // Late news from a search nobody waits for any more.
+        let _ = ui.app.update(Message::CopiesFound(id, Ok(Vec::new())));
+        assert!(ui.app.copies.is_none());
     }
 
     #[test]

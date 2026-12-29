@@ -3,7 +3,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
@@ -17,13 +17,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::filename;
 use crate::limiter::RateLimiter;
-use crate::{dash, ftp, hls, torrent};
+use crate::sources::{SourceInfo, SourceState, Sources};
+use crate::{dash, ftp, hls, mirror, torrent};
 
 const MAX_CONNECTIONS: usize = 32;
 /// Below this size an extra connection costs more than it saves.
 const MIN_SEGMENT: u64 = 1024 * 1024;
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Below this size it is not worth asking the server for its mirrors.
+const MIN_MIRRORED: u64 = 4 * MIN_SEGMENT;
+/// Mirrors used at once, and how many are tried to get there.
+const MAX_MIRRORS: usize = 5;
+const MAX_MIRRORS_TRIED: usize = 12;
+/// How often a connection looks at its speed, and at the other sources.
+const SPEED_WINDOW: Duration = Duration::from_millis(500);
+/// Too little to tell a speed from.
+const MIN_MEASURED: u64 = 128 * 1024;
+/// Silence after which a source is left, when there is another.
+const STALLED: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -55,6 +67,8 @@ pub enum Error {
     Archive(String),
     #[error("cannot check for updates: {0}")]
     Update(String),
+    #[error("cannot use another source: {0}")]
+    Mirror(String),
     #[error("a download task crashed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("database error: {0}")]
@@ -78,6 +92,14 @@ pub struct DownloadOptions {
     pub headers: Vec<(String, String)>,
     /// Expected SHA-256 of the finished file, in hexadecimal.
     pub sha256: Option<String>,
+    /// Other addresses of the same file, used along with `url` once their
+    /// size and extracts of their content have been compared with it.
+    pub mirrors: Vec<String>,
+    /// Also use the mirrors the server announces.
+    pub announced_mirrors: bool,
+    /// The name an earlier attempt gave the file, to find it again when the
+    /// server is no longer there to say it.
+    pub known_name: Option<String>,
     /// Shared bandwidth cap; share one limiter between downloads for a global cap.
     pub limiter: Option<Arc<RateLimiter>>,
     /// BitTorrent: peers to contact besides those found for the torrent.
@@ -121,6 +143,9 @@ impl DownloadOptions {
             max_retries: 8,
             headers: Vec::new(),
             sha256: None,
+            mirrors: Vec::new(),
+            announced_mirrors: true,
+            known_name: None,
             limiter: None,
             peers: Vec::new(),
             torrent_discovery: true,
@@ -133,6 +158,15 @@ impl DownloadOptions {
 
     fn get(&self, client: &Client) -> RequestBuilder {
         self.get_url(client, &self.url)
+    }
+
+    /// A request to one of the sources; only the original address gets this
+    /// download's extra headers.
+    fn get_source(&self, client: &Client, url: &str, origin: bool) -> RequestBuilder {
+        match origin {
+            true => self.get_url(client, url),
+            false => mirror::request(client, self, url),
+        }
     }
 
     /// A request for `url` carrying this download's extra headers.
@@ -153,6 +187,7 @@ pub struct Progress {
     path: Mutex<Option<PathBuf>>,
     upload_speed: AtomicU64,
     seeding: std::sync::atomic::AtomicBool,
+    sources: Mutex<Option<Arc<Sources>>>,
 }
 
 impl Progress {
@@ -200,6 +235,14 @@ impl Progress {
 
     pub(crate) fn set_seeding(&self, seeding: bool) {
         self.seeding.store(seeding, Ordering::Relaxed);
+    }
+
+    /// Where the file is coming from: its address and the mirrors tried.
+    /// Empty until the transfer has started, and for anything but a web file
+    /// fetched in segments.
+    pub fn sources(&self) -> Vec<SourceInfo> {
+        let sources = self.sources.lock().unwrap();
+        sources.as_ref().map(|s| s.list()).unwrap_or_default()
     }
 
     /// Where the finished file will be; `None` until the name has been settled.
@@ -261,34 +304,81 @@ pub async fn download(
         let target = ftp::download(opts, &progress, &cancel).await?;
         return verified(target, opts).await;
     }
+    match web_download(client, opts, &progress, &cancel).await {
+        // Some mirror gave wrong data. Without the mirrors it can only be
+        // the server's own.
+        Err(Failure::Mirrored(_)) => {
+            let mut alone = opts.clone();
+            alone.mirrors.clear();
+            alone.announced_mirrors = false;
+            progress.set_downloaded(0);
+            web_download(client, &alone, &progress, &cancel).await
+        }
+        outcome => outcome,
+    }
+    .map_err(|failure| match failure {
+        Failure::Plain(error) | Failure::Mirrored(error) => error,
+    })
+}
+
+enum Failure {
+    Plain(Error),
+    /// The checksum is wrong, some of the data came from mirrors, and the
+    /// server can still be asked for all of it. The file has been deleted.
+    Mirrored(Error),
+}
+
+impl<E: Into<Error>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Failure::Plain(error.into())
+    }
+}
+
+async fn web_download(
+    client: &Client,
+    opts: &DownloadOptions,
+    progress: &Arc<Progress>,
+    cancel: &CancellationToken,
+) -> std::result::Result<PathBuf, Failure> {
     // A busy server (429, 5xx) or a network hiccup is worth waiting out here
-    // too, not only once the transfer has started.
+    // too, not only once the transfer has started. Less so with mirrors.
+    let patience = match opts.mirrors.is_empty() {
+        true => opts.max_retries,
+        false => opts.max_retries.min(2),
+    };
     let mut failures = 0u32;
     let probe = loop {
-        match probe(client, opts, &cancel).await {
+        match probe(client, opts, cancel).await {
             Ok(probe) => break probe,
-            Err(e) if is_retryable(&e) && failures < opts.max_retries => failures += 1,
-            Err(e) => return Err(e),
+            Err(e) if is_retryable(&e) && failures < patience => failures += 1,
+            Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+            Err(e) if opts.mirrors.is_empty() => return Err(e.into()),
+            Err(e) => return Ok(from_mirrors(client, opts, e, progress, cancel).await?),
         }
         tokio::select! {
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = cancel.cancelled() => return Err(Error::Cancelled.into()),
             _ = tokio::time::sleep(backoff(failures)) => {}
         }
     };
     let content_type = probe.content_type.as_deref();
     if hls::is_playlist(&opts.url, content_type) {
-        let target = hls::download(client, opts, &progress, &cancel).await?;
-        return verified(target, opts).await;
+        let target = hls::download(client, opts, progress, cancel).await?;
+        return Ok(verified(target, opts).await?);
     }
     if torrent::is_torrent_file(&opts.url, content_type) {
         let description = opts.get_url(client, &opts.url).send().await?;
         let bytes = description.error_for_status()?.bytes().await?.to_vec();
         let source = torrent::Source::File(bytes);
-        return torrent::download(source, opts, &progress, &cancel).await;
+        return Ok(torrent::download(source, opts, progress, cancel).await?);
     }
     if dash::is_manifest(&opts.url, content_type) {
-        let target = dash::download(client, opts, &progress, &cancel).await?;
-        return verified(target, opts).await;
+        let target = dash::download(client, opts, progress, cancel).await?;
+        return Ok(verified(target, opts).await?);
+    }
+    if mirror::is_metalink(&opts.url, content_type) {
+        let described = described_by_metalink(client, opts).await?;
+        // Its first mirror stands for the original address.
+        return Box::pin(web_download(client, &described, progress, cancel)).await;
     }
     let name = filename::sanitize(opts.file_name.as_deref().unwrap_or(&probe.name));
     fs::create_dir_all(&opts.dir).await?;
@@ -310,12 +400,123 @@ pub async fn download(
             let state = saved.unwrap_or_else(|| {
                 State::fresh(&opts.url, total, probe.validator, opts.connections)
             });
-            segmented(client, opts, &target, state, &progress, &cancel).await?;
+            let sources = Arc::new(Sources::default());
+            sources.add(&opts.url, state.validator.clone(), true);
+            let announced = (opts.announced_mirrors && total >= MIN_MIRRORED)
+                .then_some((probe.announced, probe.redirected));
+            let origin = Origin { sources, announced };
+            let checks = segmented(client, opts, &target, state, origin, progress, cancel).await?;
+            return match checks.verify(&target, opts).await {
+                Err(error @ Error::Checksum { .. }) if checks.mirrored => {
+                    fs::remove_file(&target).await?;
+                    Err(Failure::Mirrored(error))
+                }
+                Err(error) => Err(error.into()),
+                Ok(()) => Ok(target),
+            };
         }
-        None => single_stream(client, opts, &target, probe.total, &progress, &cancel).await?,
+        None => single_stream(client, opts, &target, probe.total, progress, cancel).await?,
     }
 
-    verified(target, opts).await
+    Ok(verified(target, opts).await?)
+}
+
+/// The download a Metalink document stands for.
+async fn described_by_metalink(client: &Client, opts: &DownloadOptions) -> Result<DownloadOptions> {
+    let files = mirror::fetch_metalink(opts.get(client)).await?;
+    let mut files = files.unwrap_or_default();
+    if files.len() != 1 {
+        let reason = format!("this Metalink describes {} files, not one", files.len());
+        return Err(Error::Mirror(reason));
+    }
+    let file = files.remove(0);
+    let mut mirrors = file.mirrors.into_iter();
+    let first = mirrors.find(|url| !mirror::is_metalink(url, None));
+    let mut described = opts.clone();
+    described.url = first.ok_or_else(|| Error::Mirror("it gives no web address".into()))?;
+    described.mirrors.extend(mirrors);
+    // Meant for the site of the document, not for the mirrors.
+    described
+        .headers
+        .retain(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
+    described.file_name = described.file_name.or(Some(file.name));
+    described.sha256 = described.sha256.or(file.sha256);
+    Ok(described)
+}
+
+/// Downloads, or finishes downloading, from the mirrors alone: the server
+/// failed with `error`.
+async fn from_mirrors(
+    client: &Client,
+    opts: &DownloadOptions,
+    error: Error,
+    progress: &Arc<Progress>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let from_url = || {
+        let url = reqwest::Url::parse(&opts.url).ok()?;
+        filename::from_url(&url)
+    };
+    let name = opts.file_name.clone().or_else(|| opts.known_name.clone());
+    let name = filename::sanitize(&name.or_else(from_url).unwrap_or_default());
+    fs::create_dir_all(&opts.dir).await?;
+    let (target, _claim, _) = choose_target(&opts.dir.join(name), &opts.url, None, &None);
+    let mut saved = State::read(&target)
+        .filter(|state| state.is_coherent(&target, state.total, &state.validator));
+    let samples = match &saved {
+        Some(state) => mirror::local_samples(&part_path(&target), &state.written())?,
+        None => Vec::new(),
+    };
+
+    let sources = Arc::new(Sources::default());
+    sources.reject(&opts.url, true, SourceState::Failed);
+    for url in &opts.mirrors {
+        let request = mirror::request(client, opts, url);
+        let probe = match probe_with(request, cancel).await {
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Ok(probe) if probe.ranged => probe,
+            _ => {
+                sources.reject(url, false, SourceState::Failed);
+                continue;
+            }
+        };
+        let Some(total) = probe.total.filter(|&total| total > 0) else {
+            continue;
+        };
+        // What is already on disk must be the start of this very file.
+        if let Some(state) = &saved
+            && (state.total != total
+                || !mirror::matches(client, opts, url, total, &samples)
+                    .await
+                    .unwrap_or(false))
+        {
+            sources.reject(url, false, SourceState::Different);
+            continue;
+        }
+        sources.add(url, probe.validator, false);
+        progress.set_total(total);
+        progress.set_path(&target);
+        let state = saved
+            .take()
+            .unwrap_or_else(|| State::fresh(&opts.url, total, None, opts.connections));
+        let origin = Origin {
+            sources,
+            announced: None,
+        };
+        let checks = segmented(client, opts, &target, state, origin, progress, cancel).await?;
+        checks.verify(&target, opts).await?;
+        return Ok(target);
+    }
+    *progress.sources.lock().unwrap() = Some(sources);
+    Err(error)
+}
+
+/// What an unfinished download has on disk, to compare copies with: the size
+/// of the file and extracts of it.
+pub(crate) fn partial_samples(target: &Path, url: &str) -> Option<(u64, mirror::Samples)> {
+    let state = State::read(target).filter(|state| state.url == url)?;
+    let samples = mirror::local_samples(&part_path(target), &state.written()).ok()?;
+    Some((state.total, samples))
 }
 
 /// Checks the finished file against the expected checksum, if one was given.
@@ -329,23 +530,34 @@ async fn verified(target: PathBuf, opts: &DownloadOptions) -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 // Probing
 
-struct Probe {
-    total: Option<u64>,
-    ranged: bool,
+pub(crate) struct Probe {
+    pub total: Option<u64>,
+    pub ranged: bool,
     /// Strong ETag or Last-Modified, sent back as `If-Range`.
     validator: Option<String>,
-    name: String,
+    pub name: String,
     content_type: Option<String>,
+    announced: mirror::Announced,
+    /// The answer came from another address than the one asked.
+    redirected: bool,
+    url: reqwest::Url,
 }
 
 /// Asks for the first byte only: a 206 answer proves range support and gives
 /// the total size, which a HEAD request often does not.
-async fn probe(
+pub(crate) async fn probe(
     client: &Client,
     opts: &DownloadOptions,
     cancel: &CancellationToken,
 ) -> Result<Probe> {
-    let request = opts.get(client).header(RANGE, "bytes=0-0").send();
+    let mut probe = probe_with(opts.get(client), cancel).await?;
+    let asked = reqwest::Url::parse(&opts.url).ok();
+    probe.redirected = asked.is_some_and(|asked| asked != probe.url);
+    Ok(probe)
+}
+
+async fn probe_with(request: RequestBuilder, cancel: &CancellationToken) -> Result<Probe> {
+    let request = request.header(RANGE, "bytes=0-0").send();
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(Error::Cancelled),
         r = request => r?,
@@ -377,11 +589,14 @@ async fn probe(
         validator,
         name,
         content_type: header(reqwest::header::CONTENT_TYPE),
+        announced: mirror::announced(resp.headers(), resp.url()),
+        redirected: false,
+        url: resp.url().clone(),
     })
 }
 
 /// Parses the total out of `Content-Range: bytes 0-0/12345`.
-fn content_range_total(resp: &Response) -> Option<u64> {
+pub(crate) fn content_range_total(resp: &Response) -> Option<u64> {
     let value = resp.headers().get(CONTENT_RANGE)?.to_str().ok()?;
     value.rsplit('/').next()?.trim().parse().ok()
 }
@@ -501,9 +716,20 @@ pub(crate) struct State {
     total: u64,
     validator: Option<String>,
     segments: Vec<Segment>,
+    /// Some of the data came from a mirror.
+    #[serde(default)]
+    mirrored: bool,
+    /// The checksum the server or its Metalink announced.
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 impl State {
+    /// The ranges safely on disk, as start and length.
+    fn written(&self) -> Vec<(u64, u64)> {
+        self.segments.iter().map(|s| (s.start, s.done)).collect()
+    }
+
     fn fresh(url: &str, total: u64, validator: Option<String>, connections: usize) -> Self {
         let wanted = connections.clamp(1, MAX_CONNECTIONS) as u64;
         let count = wanted.min(total.div_ceil(MIN_SEGMENT)).max(1);
@@ -523,6 +749,8 @@ impl State {
             total,
             validator,
             segments,
+            mirrored: false,
+            sha256: None,
         }
     }
 
@@ -534,6 +762,8 @@ impl State {
             total: 0,
             validator: None,
             segments: Vec::new(),
+            mirrored: false,
+            sha256: None,
         }
     }
 
@@ -585,7 +815,10 @@ impl State {
 struct Shared {
     client: Client,
     opts: DownloadOptions,
-    validator: Option<String>,
+    total: u64,
+    sources: Arc<Sources>,
+    /// The checksum announced along with the mirrors.
+    announced_sha256: Mutex<Option<String>>,
     part: PathBuf,
     segments: Mutex<Vec<Segment>>,
     progress: Arc<Progress>,
@@ -620,14 +853,119 @@ impl Shared {
     }
 }
 
+/// Where a segmented download starts from.
+struct Origin {
+    sources: Arc<Sources>,
+    /// What the server announced and whether it redirected the request;
+    /// `None` to use only the mirrors given.
+    announced: Option<(mirror::Announced, bool)>,
+}
+
+/// How to check a file once its last segment is there.
+struct Checks {
+    mirrored: bool,
+    /// The announced checksum, which only matters once mirrors took part.
+    sha256: Option<String>,
+}
+
+impl Checks {
+    async fn verify(&self, target: &Path, opts: &DownloadOptions) -> Result<()> {
+        let announced = self.sha256.as_ref().filter(|_| self.mirrored);
+        match opts.sha256.as_ref().or(announced) {
+            Some(expected) => verify_sha256(target, expected).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Looks for mirrors and hands over those that hold the same file, while the
+/// download is already running from the sources it has.
+async fn scout(shared: Arc<Shared>, announced: Option<(mirror::Announced, bool)>) {
+    let (client, opts) = (&shared.client, &shared.opts);
+    let mut candidates: Vec<String> = opts.mirrors.clone();
+    if let Some((mut announced, redirected)) = announced {
+        let asked = match announced.metalinks.first() {
+            Some(url) => Some(opts.get_source(client, url, same_site(url, &opts.url))),
+            // Servers that spread people over mirrors describe them on request.
+            None if redirected && announced.mirrors.is_empty() => Some(opts.get(client)),
+            None => None,
+        };
+        if let Some(request) = asked
+            && let Ok(Some(files)) = mirror::fetch_metalink(request).await
+            && let Some(file) = files.into_iter().find(|f| f.size == Some(shared.total))
+        {
+            announced.mirrors.extend(file.mirrors);
+            announced.sha256 = file.sha256.or(announced.sha256);
+        }
+        // A plain connection can be tampered with; a checksum would tell.
+        let safe = |url: &String| {
+            url.starts_with("https:")
+                || opts.url.starts_with("http:")
+                || opts.sha256.is_some()
+                || announced.sha256.is_some()
+        };
+        candidates.extend(announced.mirrors.iter().filter(|url| safe(url)).cloned());
+        if announced.sha256.is_some() {
+            *shared.announced_sha256.lock().unwrap() = announced.sha256;
+        }
+    }
+    let known: Vec<String> = shared.sources.list().into_iter().map(|s| s.url).collect();
+    let mut seen = BTreeSet::from_iter(known);
+    candidates.retain(|url| mirror::is_web(url) && seen.insert(url.clone()));
+    if candidates.is_empty() {
+        return;
+    }
+
+    // A source that is already trusted says what the file looks like.
+    let sources = shared.sources.list();
+    let Some(trusted) = sources.iter().find(|s| s.state == SourceState::Usable) else {
+        return;
+    };
+    let request = || opts.get_source(client, &trusted.url, trusted.origin);
+    let Ok(samples) = mirror::reference(request, shared.total).await else {
+        return;
+    };
+    let mut used = 0;
+    for url in candidates.into_iter().take(MAX_MIRRORS_TRIED) {
+        if used == MAX_MIRRORS {
+            return;
+        }
+        let request = mirror::request(client, opts, &url);
+        let Ok(probe) = probe_with(request, &shared.stop).await else {
+            shared.sources.reject(&url, false, SourceState::Failed);
+            continue;
+        };
+        if !probe.ranged {
+            shared.sources.reject(&url, false, SourceState::Failed);
+            continue;
+        }
+        match mirror::matches(client, opts, &url, shared.total, &samples).await {
+            Ok(true) => {
+                shared.sources.add(&url, probe.validator, false);
+                used += 1;
+            }
+            Ok(false) => shared.sources.reject(&url, false, SourceState::Different),
+            Err(_) => shared.sources.reject(&url, false, SourceState::Failed),
+        }
+    }
+}
+
+fn same_site(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
 async fn segmented(
     client: &Client,
     opts: &DownloadOptions,
     target: &Path,
     mut state: State,
+    origin: Origin,
     progress: &Arc<Progress>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Checks> {
     let part = part_path(target);
     let file = OpenOptions::new()
         .create(true)
@@ -645,12 +983,27 @@ async fn segmented(
     let shared = Arc::new(Shared {
         client: client.clone(),
         opts: opts.clone(),
-        validator: state.validator.clone(),
+        total: state.total,
+        sources: origin.sources,
+        announced_sha256: Mutex::new(state.sha256.clone()),
         part: part.clone(),
         segments: Mutex::new(state.segments.clone()),
         progress: progress.clone(),
         stop: cancel.child_token(),
     });
+
+    *progress.sources.lock().unwrap() = Some(shared.sources.clone());
+    let mirrored_before = state.mirrored;
+    let refresh = |state: &mut State| {
+        state.segments = shared.segments.lock().unwrap().clone();
+        state.mirrored = mirrored_before || shared.sources.mirrored();
+        state.sha256 = shared.announced_sha256.lock().unwrap().clone();
+    };
+    // Dropping it, on every way out, ends the search for mirrors.
+    let mut scouts = JoinSet::new();
+    if origin.announced.is_some() || !opts.mirrors.is_empty() {
+        scouts.spawn(scout(shared.clone(), origin.announced));
+    }
 
     // A resumed download may hold more unfinished segments than connections.
     let mut pending: VecDeque<usize> = (0..state.segments.len())
@@ -667,7 +1020,7 @@ async fn segmented(
     let outcome = loop {
         tokio::select! {
             _ = tick.tick() => {
-                state.segments = shared.segments.lock().unwrap().clone();
+                refresh(&mut state);
                 state.save(target).await?;
             }
             joined = workers.join_next() => match joined {
@@ -686,42 +1039,77 @@ async fn segmented(
     if let Err(error) = outcome {
         shared.stop.cancel();
         while workers.join_next().await.is_some() {}
-        state.segments = shared.segments.lock().unwrap().clone();
+        refresh(&mut state);
         state.save(target).await?;
         return Err(error);
     }
 
     fs::rename(&part, target).await?;
     let _ = fs::remove_file(state_path(target)).await;
-    Ok(())
+    refresh(&mut state);
+    Ok(Checks {
+        mirrored: state.mirrored,
+        sha256: state.sha256,
+    })
 }
 
-/// Downloads one segment, retrying with backoff until it is complete.
+/// Downloads one segment, retrying with backoff until it is complete. With
+/// several sources, a failure moves on to another one rather than waiting.
 async fn run_segment(shared: Arc<Shared>, index: usize) -> Result<()> {
     let done = || shared.segments.lock().unwrap()[index].done;
     let mut file = OpenOptions::new().write(true).open(&shared.part).await?;
     let mut failures = 0u32;
+    let mut source = shared.sources.pick();
     loop {
         let before = done();
-        let error = match fetch_segment(&shared, index, &mut file).await {
-            Ok(()) => return Ok(()),
-            Err(e) if !is_retryable(&e) => return Err(e),
+        let outcome = fetch_segment(&shared, index, source, &mut file).await;
+        shared.sources.release(source);
+        let error = match outcome {
+            Ok(Fetched::Finished) => return Ok(()),
+            Ok(Fetched::MoveTo(better)) => {
+                source = better;
+                continue;
+            }
+            Err(e @ (Error::Cancelled | Error::Io(_))) => return Err(e),
+            // The mirrors hold what the original address no longer does.
+            Err(Error::RemoteChanged) if shared.sources.get(source).2 => {
+                return Err(Error::RemoteChanged);
+            }
             Err(e) => e,
         };
-        // Progress since the last attempt means the link works: start counting again.
-        failures = if done() > before { 1 } else { failures + 1 };
-        if failures > shared.opts.max_retries {
+        let another = shared.sources.failed(source, !is_retryable(&error));
+        if !shared.sources.any_alive() {
             return Err(error);
         }
-        tokio::select! {
-            _ = shared.stop.cancelled() => return Err(Error::Cancelled),
-            _ = tokio::time::sleep(backoff(failures)) => {}
+        if !another {
+            // Progress since the last attempt means the link works: start counting again.
+            failures = if done() > before { 1 } else { failures + 1 };
+            if failures > shared.opts.max_retries {
+                return Err(error);
+            }
+            tokio::select! {
+                _ = shared.stop.cancelled() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(backoff(failures)) => {}
+            }
         }
+        source = shared.sources.pick();
     }
 }
 
+enum Fetched {
+    Finished,
+    /// This source, where the connection is already counted, is worth
+    /// carrying on with.
+    MoveTo(usize),
+}
+
 /// One HTTP request covering whatever is left of the segment.
-async fn fetch_segment(shared: &Shared, index: usize, file: &mut fs::File) -> Result<()> {
+async fn fetch_segment(
+    shared: &Shared,
+    index: usize,
+    source: usize,
+    file: &mut fs::File,
+) -> Result<Fetched> {
     let (pos, end) = {
         let mut segments = shared.segments.lock().unwrap();
         let segment = &mut segments[index];
@@ -729,17 +1117,28 @@ async fn fetch_segment(shared: &Shared, index: usize, file: &mut fs::File) -> Re
         (segment.start + segment.done, segment.end)
     };
     if pos > end {
-        return Ok(());
+        return Ok(Fetched::Finished);
     }
+    let (url, validator, origin) = shared.sources.get(source);
     let mut request = shared
         .opts
-        .get(&shared.client)
+        .get_source(&shared.client, &url, origin)
         .header(RANGE, format!("bytes={pos}-{end}"));
-    if let Some(validator) = &shared.validator {
+    if let Some(validator) = validator {
         request = request.header(IF_RANGE, validator);
     }
+    // Only worth giving up on a silent source when there is another.
+    let stalled = || async {
+        loop {
+            tokio::time::sleep(STALLED).await;
+            if shared.sources.has_choice() {
+                return;
+            }
+        }
+    };
     let mut resp = tokio::select! {
         _ = shared.stop.cancelled() => return Err(Error::Cancelled),
+        _ = stalled() => return Err(Error::Truncated),
         r = request.send() => r?,
     };
     match resp.status() {
@@ -748,11 +1147,16 @@ async fn fetch_segment(shared: &Shared, index: usize, file: &mut fs::File) -> Re
         StatusCode::OK => return Err(Error::RemoteChanged),
         s => return Err(Error::Status(s)),
     }
+    if content_range_total(&resp).is_some_and(|total| total != shared.total) {
+        return Err(Error::RemoteChanged);
+    }
 
+    let mut window = (Instant::now(), 0u64);
     file.seek(SeekFrom::Start(pos)).await?;
     loop {
         let chunk = tokio::select! {
             _ = shared.stop.cancelled() => return Err(Error::Cancelled),
+            _ = stalled() => return Err(Error::Truncated),
             c = resp.chunk() => c?,
         };
         let Some(chunk) = chunk else {
@@ -771,19 +1175,37 @@ async fn fetch_segment(shared: &Shared, index: usize, file: &mut fs::File) -> Re
         // tokio writes in the background; only count bytes that reached the OS.
         file.flush().await?;
         shared.progress.downloaded.fetch_add(n, Ordering::Relaxed);
-        let finished = {
+        shared.sources.received(source, n);
+        let left = {
             let mut segments = shared.segments.lock().unwrap();
             let segment = &mut segments[index];
             segment.done += n;
-            segment.is_finished()
+            segment.len().saturating_sub(segment.done)
         };
-        if finished {
-            return Ok(());
+        window.1 += n;
+        if left == 0 {
+            // A fast source is done before its speed is ever looked at.
+            if window.1 >= MIN_MEASURED {
+                let elapsed = window.0.elapsed().as_secs_f64().max(0.001);
+                let speed = window.1 as f64 / elapsed;
+                shared.sources.measured(source, speed, false);
+            }
+            return Ok(Fetched::Finished);
         }
         if let Some(limiter) = &shared.opts.limiter {
             tokio::select! {
                 _ = shared.stop.cancelled() => return Err(Error::Cancelled),
                 _ = limiter.acquire(n) => {}
+            }
+        }
+        let elapsed = window.0.elapsed();
+        if elapsed >= SPEED_WINDOW {
+            let speed = window.1 as f64 / elapsed.as_secs_f64();
+            window = (Instant::now(), 0);
+            // Not worth a new connection for what a second will finish.
+            let may_move = left as f64 > speed;
+            if let Some(better) = shared.sources.measured(source, speed, may_move) {
+                return Ok(Fetched::MoveTo(better));
             }
         }
     }

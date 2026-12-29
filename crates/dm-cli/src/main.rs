@@ -30,6 +30,12 @@ struct Args {
     /// Expected SHA-256 of the file, checked once downloaded
     #[arg(long)]
     sha256: Option<String>,
+    /// Another address of the same file, used along with the URL (repeatable)
+    #[arg(long = "mirror")]
+    mirrors: Vec<String>,
+    /// Do not use the mirrors the server announces
+    #[arg(long)]
+    no_mirrors: bool,
     /// Speed limit in KB/s
     #[arg(long)]
     limit: Option<u64>,
@@ -57,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
     opts.connections = args.connections;
     opts.headers = args.headers;
     opts.sha256 = args.sha256;
+    opts.mirrors = args.mirrors;
+    opts.announced_mirrors = !args.no_mirrors;
     opts.limiter = args.limit.map(|kb| Arc::new(RateLimiter::new(kb * 1024)));
 
     let client = dm_core::default_client().context("cannot create the HTTP client")?;
@@ -84,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
     println!("{} file(s) found", files.len());
     // The name asked for can only be given to one file.
     opts.file_name = None;
+    opts.mirrors.clear();
     for file in files {
         opts.url = file.url;
         finish(fetch(&client, &opts, &cancel).await)?;
